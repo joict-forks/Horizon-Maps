@@ -756,12 +756,13 @@ private fun RoutesSection(prefs: Prefs, engine: NavEngine) {
     }
 }
 
-/** Car or lorry; for a lorry its size and weight, which every route is then planned for (see Vehicle). */
+/** Car, motorcycle or lorry; for a lorry its size and weight, which every route is then planned for (see Vehicle). */
 @Composable
 private fun VehicleGroup(prefs: Prefs, imperial: Boolean) {
-    val lorry = prefs.s(PreferenceKeys.VEHICLE, "car") == "lorry"
+    val kind = prefs.s(PreferenceKeys.VEHICLE, "car")
+    val lorry = kind == "lorry"
     SGroup(L.t("Vehicle"), footer = if (lorry) L.t("Used by TomTom and offline routes, and by Mapbox for height, width and weight. Limits come from the map data, so some may be missing: always follow the road signs.") else null) {
-        SChoice(L.t("Vehicle"), listOf("car" to L.t("Car"), "lorry" to L.t("Lorry")), if (lorry) "lorry" else "car",
+        SChoice(L.t("Vehicle"), listOf("car" to L.t("Car"), "motorcycle" to L.t("Motorcycle"), "lorry" to L.t("Lorry")), kind,
             if (lorry) L.t("Routes avoid low bridges, weight limits and lorry bans for your size") else null) { prefs.put(PreferenceKeys.VEHICLE, it) }
         // your top speed for arrival times (vans, lorries, towing), in the units you drive in (GitHub #134)
         run {

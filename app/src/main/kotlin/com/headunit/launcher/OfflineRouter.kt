@@ -252,6 +252,11 @@ object OfflineRouter {
         m.remove("timezone")
         // a big pack (all of England is 3.8 GB) mustn't be allowed to fill the phone's memory while it plans a longer route
         if (m.optLong("max_cache_size", 1L shl 30) > (192L shl 20)) m.put("max_cache_size", 192L shl 20)
+        // Valhalla refuses a motorcycle anything over 500 km by default; a car may go ten times as far
+        j.optJSONObject("service_limits")?.let { l ->
+            val car = l.optJSONObject("auto")?.optDouble("max_distance", 0.0) ?: 0.0
+            l.optJSONObject("motorcycle")?.let { if (car > it.optDouble("max_distance", 0.0)) it.put("max_distance", car) }
+        }
         val out = File(d, "valhalla_device.json")
         out.writeText(j.toString())
         return out.absolutePath
@@ -1033,7 +1038,7 @@ object OfflineRouter {
         locs.put(JSONObject().put("lat", to.lat).put("lon", to.lon).apply { if (MapboxRest.curbSide) put("preferred_side", "same") })
         val req = JSONObject().put("locations", locs)
             .put("directions_options", JSONObject().put("units", "kilometers").put("language", "en-GB"))
-        // a car, or a lorry with its size and weight (Valhalla's truck mode)
+        // a car, a motorcycle, or a lorry with its size and weight (Valhalla's truck mode)
         Vehicle.valhalla(req)
         val ex = exclude
         if (ex.isNotEmpty()) {

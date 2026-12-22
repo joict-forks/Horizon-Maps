@@ -8,7 +8,7 @@ import org.junit.Test
 
 /** The small calculations that are easy to get subtly wrong: lorry limits, prices, distances, camera directions. */
 class FiddlyMathTest {
-    @After fun backToCar() { Vehicle.lorry = false; Vehicle.heightCm = 400; Vehicle.widthCm = 255; Vehicle.lengthCm = 1650; Vehicle.weightT10 = 440; Vehicle.axleT10 = 115; Vehicle.hazmat = false }
+    @After fun backToCar() { Vehicle.lorry = false; Vehicle.motorcycle = false; Vehicle.avoidMotorways = false; Vehicle.topSpeedMs = 0.0; Vehicle.heightCm = 400; Vehicle.widthCm = 255; Vehicle.lengthCm = 1650; Vehicle.weightT10 = 440; Vehicle.axleT10 = 115; Vehicle.hazmat = false }
 
     // ---- lorry limits read from OpenStreetMap ----
     @Test fun heightsInMetres() {
@@ -66,6 +66,14 @@ class FiddlyMathTest {
         val mb = Vehicle.mapbox()
         assertTrue(mb.contains("max_height=4.20"))
         assertTrue(mb.contains("max_weight=44.00"))
+    }
+
+    @Test fun motorcycleAsksForItsOwnMode() {
+        Vehicle.motorcycle = true
+        assertEquals("&travelMode=motorcycle", Vehicle.tomtom())
+        assertEquals("", Vehicle.mapbox())
+        Vehicle.topSpeedMs = 100 / 3.6
+        assertEquals("&travelMode=motorcycle&vehicleMaxSpeed=100", Vehicle.tomtom())
     }
 
     @Test fun lorryHeightInFeetToo() {

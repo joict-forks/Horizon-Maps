@@ -44,6 +44,13 @@ class ExternalLinksTest {
         assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
     }
 
+    @Test fun keepsOneTripOffMotorways() {
+        assertTrue(ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation&avoid=motorways")!!.noMotorways)
+        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&intent=start_navigation")!!.noMotorways)
+        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.noMotorways)
+        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways")!!.noMotorways)
+    }
+
     @Test fun stopsTheTrip() {
         val t = ExternalLinks.parse("geo:0,0?intent=stop_navigation")!!
         assertTrue(t.stop)

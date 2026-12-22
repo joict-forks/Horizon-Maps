@@ -16,6 +16,8 @@ object RouteSync {
     /** The trip under way (destination and stops), so an engine that starts later joins it. */
     @Volatile var current: Pair<Place, List<Place>>? = null
         private set
+    /** Where a trip that keeps off motorways goes, when the link that started it asked for that (null otherwise). */
+    @Volatile var noMotorwaysTo: LL? = null
 
     /** True while an Android Auto screen is connected (for the phone's "navigating on your car" screen). */
     var carOn by androidx.compose.runtime.mutableStateOf(false)
@@ -80,7 +82,7 @@ object RouteSync {
     fun ended(from: NavEngine) {
         // an engine that has already left (the car screen being unplugged) doesn't end the phone's trip
         if (applying || synchronized(engines) { from !in engines }) return
-        current = null
+        current = null; noMotorwaysTo = null
         for (e in others(from)) if (e.route != null) apply { e.endRoute() }
     }
 

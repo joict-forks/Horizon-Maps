@@ -3365,7 +3365,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         // trip would otherwise start avoiding them near the end)
         if (to != null && (newTrip || mwFor?.let { Geo.dist(it, to) > 50.0 } != false)) { mwFor = to; mwTripM = from?.let { Geo.dist(it, to) } }
         val avoidMw = NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
-            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM)
+            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM) ||
+            // (the link that started this trip asked for it; the route may end at the street entrance, a little way from the place itself)
+            (to != null && RouteSync.noMotorwaysTo?.let { Geo.dist(it, to) < 300.0 } == true)
         // areas to keep out of: roads you asked to avoid on this trip, and clean air zones when that is switched on
         // (a zone you start or finish in cannot be avoided, so it is left out)
         val rects = ArrayList<Pair<LL, LL>>(sessionAvoid)
@@ -5269,7 +5271,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         val planning = routeJob?.isActive == true
         if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
         if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
-        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
+        fun go(p: Place) { if (driving()) endRoute(); RouteSync.noMotorwaysTo = if (t.noMotorways) p.pos else null; startRoute(p, startNow = true) }
         val q = t.query?.trim().orEmpty()
         val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
         when {

@@ -7,8 +7,10 @@ import java.net.URLDecoder
 
 /** A destination handed over by another app: exact coordinates, or text to search for. */
 /** [addStop]: asked for as a stop on the way ("add a stop at …"), rather than as where to go instead. */
-/** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place. */
-class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false)
+/** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place.
+ *  [noMotorways]: that trip keeps off motorways, whatever the settings say. */
+class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false,
+    val noMotorways: Boolean = false)
 
 /**
  * Reads destinations shared from other apps: geo: links, google.navigation: links, Google Maps web links
@@ -82,11 +84,12 @@ object ExternalLinks {
             if (intent.equals("stop_navigation", true)) return SharedTarget(null, "", null, stop = true)
             val stop = intent.equals("add_a_stop", true)
             val now = intent.equals("start_navigation", true)
+            val noMw = now && param(text, "avoid").equals("motorways", true)
             val qp = ll(q)
-            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now)
-            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now)
+            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, noMotorways = noMw)
+            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, noMotorways = noMw)
             val p = ll(text.removePrefix("geo:").substringBefore('?'))
-            return if (p != null) SharedTarget(p, "Shared location", null, stop, now) else null
+            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, noMotorways = noMw) else null
         }
         if (lower.startsWith("google.navigation:")) {
             val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }

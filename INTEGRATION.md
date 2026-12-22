@@ -61,6 +61,8 @@ with no route choice; a name or address goes to the best match. It replaces a tr
 val uri = Uri.parse("geo:0,0?q=51.5014,-0.1419(Buckingham Palace)&intent=start_navigation")
 ```
 
+Add `&avoid=motorways` to keep that trip off motorways, whatever the settings say.
+
 `geo:0,0?intent=stop_navigation` ends the current trip.
 
 ### Also accepted

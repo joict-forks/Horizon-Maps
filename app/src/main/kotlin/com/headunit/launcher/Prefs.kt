@@ -461,7 +461,7 @@ internal object PreferenceKeys {
     const val EV_SHOW_FUEL = "evshowfuel"
     /** While navigating, the notification shows the next turn (arrow, distance, road) for launchers, watches and other screens. */
     const val TURN_NOTIF = "turnnotif"
-    /** What routes are planned for: "car" or "lorry" (Settings > Routes > Vehicle), and the lorry's measurements:
+    /** What routes are planned for: "car", "motorcycle" or "lorry" (Settings > Routes > Vehicle), and the lorry's measurements:
      *  height, width and length in cm, weight and axle weight in tonnes x 10, and whether it carries hazardous goods. */
     const val VEHICLE = "vehicle"
     /** Top speed for arrival times (GitHub #134): the number, and whether it's in "mph" or "kmh"; 0 = off. */
