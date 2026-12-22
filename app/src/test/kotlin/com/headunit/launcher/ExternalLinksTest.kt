@@ -33,4 +33,21 @@ class ExternalLinksTest {
         assertEquals(51.5007, t.pos!!.lat, 1e-6)
         assertEquals("Big Ben", t.name)
     }
+
+    @Test fun startsWithoutATap() {
+        val t = ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation")!!
+        assertTrue(t.startNow)
+        assertFalse(t.addStop)
+        assertEquals("Big Ben", t.name)
+        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.startNow)
+        assertTrue(ExternalLinks.parse("geo:51.5007,-0.1246?intent=start_navigation")!!.startNow)
+        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
+    }
+
+    @Test fun stopsTheTrip() {
+        val t = ExternalLinks.parse("geo:0,0?intent=stop_navigation")!!
+        assertTrue(t.stop)
+        assertNull(t.pos)
+        assertFalse(ExternalLinks.parse("geo:0,0?q=Googleplex")!!.stop)
+    }
 }

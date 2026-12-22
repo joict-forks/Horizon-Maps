@@ -309,6 +309,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     class PlannedTrip(val dest: Place, val arriveBy: Long, val leaveBy: Long)
     var planned by mutableStateOf<PlannedTrip?>(null)
     private var plannedJob: Job? = null
+    /** The route being planned right now ([startRoute]), so a hands-free link can call it off. */
+    private var routeJob: Job? = null
     /** A good place to fill up on a long trip (cheapest around the middle of the route, or the quickest detour). */
     var fuelSuggestion by mutableStateOf<Nearby?>(null)
     private var wrongCount = 0
@@ -3747,7 +3749,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
         val from = fix?.pos ?: map.center() ?: return
         if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
         busy = true
-        scope.launch {
+        routeJob = scope.launch {
             try {
                 val departMs = if (departInMin > 0) System.currentTimeMillis() + departInMin * 60_000L else 0L
                 var usedOffline = false
@@ -3824,6 +3826,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                 // changing stops while already driving carries straight on, without the route options in between
                 // (and Settings › My routes › Start on it: straight onto your own route)
                 if (startNow || (mineRs.isNotEmpty() && myMode == "start")) beginNavigation()
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e
             } catch (e: Exception) {
                 val m = e.message ?: ""
                 if (m.contains("signal")) {
@@ -3834,7 +3837,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                         else L.t("No signal: this route will start by itself as soon as there is a connection"), 6000)
                     if (waitingFor !== to) waitForSignal(to, departInMin, keepVia)
                 } else toast(L.t("Route failed: {0}", m), 6000)
-            } finally { busy = false }
+            } finally { if (routeJob === coroutineContext[Job]) busy = false }
         }
     }
 
@@ -5256,9 +5259,34 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
     /** Not a rest stop, picnic or play area, lay-by or car park (by its name, for search services that don't say which it is). */
     private val notServices = Regex("apartment|flats|residen|picnic|play|rest ?area|rest stop|lay-?by|toilet|viewpoint|car ?park|parking|rastplatz|parkplatz|aire de repos|aire de pique|area di sosta|área de descanso|rustplaats|parkeerplaats", RegexOption.IGNORE_CASE)
 
+    /**
+     * A hands-free link (intent=start_navigation or stop_navigation): starts or ends the trip with nothing to tap. False when [t]
+     * isn't one. The other screen (phone or car) follows through [RouteSync].
+     */
+    fun handsFree(t: SharedTarget): Boolean {
+        if (!t.stop && !t.startNow) return false
+        // (a route still being looked up or planned would otherwise start by itself after a stop, or over a newer destination)
+        val planning = routeJob?.isActive == true
+        if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
+        if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
+        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
+        val q = t.query?.trim().orEmpty()
+        val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
+        when {
+            t.pos != null -> go(Place(t.name, "Shared from another app", t.pos))
+            saved != null -> go(saved)
+            q.isNotEmpty() -> routeJob = scope.launch {
+                val p = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
+                if (p == null) toast(L.t("Couldn't find {0}", q), 4000) else go(p)
+            }
+        }
+        return true
+    }
+
     /** A destination shared from another app: routes straight to coordinates, or puts text in the search box. */
     fun openShared(t: SharedTarget) {
         externalTick++
+        if (handsFree(t)) return
         val p = t.pos
         if (p != null) {
             val pl = Place(t.name, "Shared from another app", p)

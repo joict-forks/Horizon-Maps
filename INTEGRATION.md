@@ -52,6 +52,17 @@ val uri = Uri.parse("geo:0,0?q=51.5007,-0.1246(Westminster)&intent=add_a_stop")
 
 When Horizon isn't navigating, the place is treated as the destination.
 
+### Start or stop without a tap
+
+For voice assistants and home automation. `intent=start_navigation` on a `geo:` link starts the fastest route straight away,
+with no route choice; a name or address goes to the best match. It replaces a trip already under way:
+
+```kotlin
+val uri = Uri.parse("geo:0,0?q=51.5014,-0.1419(Buckingham Palace)&intent=start_navigation")
+```
+
+`geo:0,0?intent=stop_navigation` ends the current trip.
+
 ### Also accepted
 
 - `android.intent.action.NAVIGATE` with a `geo:` link (what Google Assistant and Gemini send).

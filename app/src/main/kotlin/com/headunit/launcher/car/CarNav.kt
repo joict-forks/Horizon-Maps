@@ -208,6 +208,7 @@ class CarNavSession : Session() {
                 val ms = mapScreen ?: return@post
                 if (holder.engine !== e) return@post
                 try { ms.screenManager.popToRoot() } catch (x: Exception) { }
+                if (t != null && e.handsFree(t)) return@post
                 val p = t?.pos
                 val q = t?.query?.trim().orEmpty()
                 val asStop = t?.addStop == true && e.driving()
