@@ -1,0 +1,286 @@
+From ccc209804f90dd70da31a6ed8e4cde4999f996af Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Tue, 22 Dec 2026 21:06:49 +0100
+Subject: [PATCH] feat: plan routes for a motorcycle, and keep one trip off
+ motorways from a link
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ INTEGRATION.md                                 |  2 ++
+ .../com/headunit/launcher/ExternalLinks.kt     | 13 ++++++++-----
+ .../kotlin/com/headunit/launcher/NavEngine.kt  |  6 ++++--
+ .../com/headunit/launcher/OfflineRouter.kt     |  7 ++++++-
+ .../main/kotlin/com/headunit/launcher/Prefs.kt |  2 +-
+ .../kotlin/com/headunit/launcher/RouteSync.kt  |  4 +++-
+ .../kotlin/com/headunit/launcher/Vehicle.kt    | 18 ++++++++++++------
+ .../com/headunit/launcher/ui/SettingsScreen.kt |  7 ++++---
+ .../com/headunit/launcher/ExternalLinksTest.kt |  7 +++++++
+ .../com/headunit/launcher/FiddlyMathTest.kt    | 10 +++++++++-
+ 10 files changed, 56 insertions(+), 20 deletions(-)
+
+diff --git a/INTEGRATION.md b/INTEGRATION.md
+index 7dc48d38..109e50d8 100644
+--- a/INTEGRATION.md
++++ b/INTEGRATION.md
+@@ -61,6 +61,8 @@ with no route choice; a name or address goes to the best match. It replaces a tr
+ val uri = Uri.parse("geo:0,0?q=51.5014,-0.1419(Buckingham Palace)&intent=start_navigation")
+ ```
+ 
++Add `&avoid=motorways` to keep that trip off motorways, whatever the settings say.
++
+ `geo:0,0?intent=stop_navigation` ends the current trip.
+ 
+ ### Also accepted
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index 3a6a9b69..c1dbb2c6 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -7,8 +7,10 @@ import java.net.URLDecoder
+ 
+ /** A destination handed over by another app: exact coordinates, or text to search for. */
+ /** [addStop]: asked for as a stop on the way ("add a stop at …"), rather than as where to go instead. */
+-/** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place. */
+-class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false)
++/** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place.
++ *  [noMotorways]: that trip keeps off motorways, whatever the settings say. */
++class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false,
++    val noMotorways: Boolean = false)
+ 
+ /**
+  * Reads destinations shared from other apps: geo: links, google.navigation: links, Google Maps web links
+@@ -82,11 +84,12 @@ object ExternalLinks {
+             if (intent.equals("stop_navigation", true)) return SharedTarget(null, "", null, stop = true)
+             val stop = intent.equals("add_a_stop", true)
+             val now = intent.equals("start_navigation", true)
++            val noMw = now && param(text, "avoid").equals("motorways", true)
+             val qp = ll(q)
+-            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now)
+-            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now)
++            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, noMotorways = noMw)
++            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, noMotorways = noMw)
+             val p = ll(text.removePrefix("geo:").substringBefore('?'))
+-            return if (p != null) SharedTarget(p, "Shared location", null, stop, now) else null
++            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, noMotorways = noMw) else null
+         }
+         if (lower.startsWith("google.navigation:")) {
+             val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 16b462c3..370fc44e 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -3363,7 +3363,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // trip would otherwise start avoiding them near the end)
+         if (to != null && (newTrip || mwFor?.let { Geo.dist(it, to) > 50.0 } != false)) { mwFor = to; mwTripM = from?.let { Geo.dist(it, to) } }
+         val avoidMw = NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
+-            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM)
++            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM) ||
++            // (the link that started this trip asked for it; the route may end at the street entrance, a little way from the place itself)
++            (to != null && RouteSync.noMotorwaysTo?.let { Geo.dist(it, to) < 300.0 } == true)
+         // areas to keep out of: roads you asked to avoid on this trip, and clean air zones when that is switched on
+         // (a zone you start or finish in cannot be avoided, so it is left out)
+         val rects = ArrayList<Pair<LL, LL>>(sessionAvoid)
+@@ -5263,7 +5265,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     fun handsFree(t: SharedTarget): Boolean {
+         if (t.stop) { if (route != null || dest != null || busy) endRoute(); return true }
+         if (!t.startNow) return false
+-        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
++        fun go(p: Place) { if (driving()) endRoute(); RouteSync.noMotorwaysTo = if (t.noMotorways) p.pos else null; startRoute(p, startNow = true) }
+         val q = t.query?.trim().orEmpty()
+         val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
+         when {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt b/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt
+index f41b70d8..658ee657 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt
+@@ -252,6 +252,11 @@ object OfflineRouter {
+         m.remove("timezone")
+         // a big pack (all of England is 3.8 GB) mustn't be allowed to fill the phone's memory while it plans a longer route
+         if (m.optLong("max_cache_size", 1L shl 30) > (192L shl 20)) m.put("max_cache_size", 192L shl 20)
++        // Valhalla refuses a motorcycle anything over 500 km by default; a car may go ten times as far
++        j.optJSONObject("service_limits")?.let { l ->
++            val car = l.optJSONObject("auto")?.optDouble("max_distance", 0.0) ?: 0.0
++            l.optJSONObject("motorcycle")?.let { if (car > it.optDouble("max_distance", 0.0)) it.put("max_distance", car) }
++        }
+         val out = File(d, "valhalla_device.json")
+         out.writeText(j.toString())
+         return out.absolutePath
+@@ -1033,7 +1038,7 @@ object OfflineRouter {
+         locs.put(JSONObject().put("lat", to.lat).put("lon", to.lon).apply { if (MapboxRest.curbSide) put("preferred_side", "same") })
+         val req = JSONObject().put("locations", locs)
+             .put("directions_options", JSONObject().put("units", "kilometers").put("language", "en-GB"))
+-        // a car, or a lorry with its size and weight (Valhalla's truck mode)
++        // a car, a motorcycle, or a lorry with its size and weight (Valhalla's truck mode)
+         Vehicle.valhalla(req)
+         val ex = exclude
+         if (ex.isNotEmpty()) {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index 3a1b4600..de2c8ba8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -461,7 +461,7 @@ internal object PreferenceKeys {
+     const val EV_SHOW_FUEL = "evshowfuel"
+     /** While navigating, the notification shows the next turn (arrow, distance, road) for launchers, watches and other screens. */
+     const val TURN_NOTIF = "turnnotif"
+-    /** What routes are planned for: "car" or "lorry" (Settings > Routes > Vehicle), and the lorry's measurements:
++    /** What routes are planned for: "car", "motorcycle" or "lorry" (Settings > Routes > Vehicle), and the lorry's measurements:
+      *  height, width and length in cm, weight and axle weight in tonnes x 10, and whether it carries hazardous goods. */
+     const val VEHICLE = "vehicle"
+     /** Top speed for arrival times (GitHub #134): the number, and whether it's in "mph" or "kmh"; 0 = off. */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+index 9cbc4a42..ca89bb2d 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+@@ -16,6 +16,8 @@ object RouteSync {
+     /** The trip under way (destination and stops), so an engine that starts later joins it. */
+     @Volatile var current: Pair<Place, List<Place>>? = null
+         private set
++    /** Where a trip that keeps off motorways goes, when the link that started it asked for that (null otherwise). */
++    @Volatile var noMotorwaysTo: LL? = null
+ 
+     /** True while an Android Auto screen is connected (for the phone's "navigating on your car" screen). */
+     var carOn by androidx.compose.runtime.mutableStateOf(false)
+@@ -80,7 +82,7 @@ object RouteSync {
+     fun ended(from: NavEngine) {
+         // an engine that has already left (the car screen being unplugged) doesn't end the phone's trip
+         if (applying || synchronized(engines) { from !in engines }) return
+-        current = null
++        current = null; noMotorwaysTo = null
+         for (e in others(from)) if (e.route != null) apply { e.endRoute() }
+     }
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Vehicle.kt b/app/src/main/kotlin/com/headunit/launcher/Vehicle.kt
+index 819540c1..ab567eed 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Vehicle.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Vehicle.kt
+@@ -4,7 +4,7 @@ import org.json.JSONObject
+ import java.util.Locale
+ 
+ /**
+- * The vehicle routes are planned for (Settings > Routes > Vehicle): a car, or a lorry with its size and weight, so routes
++ * The vehicle routes are planned for (Settings > Routes > Vehicle): a car, a motorcycle, or a lorry with its size and weight, so routes
+  * keep off low bridges, weight limits and lorry bans. Read from the settings before every route ([load]).
+  *
+  * TomTom takes every measurement (lorry mode), the offline router (Valhalla's truck mode) takes every measurement too,
+@@ -12,6 +12,8 @@ import java.util.Locale
+  */
+ object Vehicle {
+     @Volatile var lorry = false
++    /** TomTom and the offline router plan for a motorcycle; Mapbox has no such mode and plans as for a car. */
++    @Volatile var motorcycle = false
+     @Volatile var heightCm = 400
+     @Volatile var widthCm = 255
+     @Volatile var lengthCm = 1650
+@@ -31,7 +33,9 @@ object Vehicle {
+     val TOP_KMH = listOf(0, 60, 70, 80, 90, 100, 110, 120)
+ 
+     fun load(prefs: Prefs) {
+-        lorry = prefs.s(PreferenceKeys.VEHICLE, "car") == "lorry"
++        val kind = prefs.s(PreferenceKeys.VEHICLE, "car")
++        lorry = kind == "lorry"
++        motorcycle = kind == "motorcycle"
+         heightCm = prefs.i(PreferenceKeys.LORRY_HEIGHT, 400).coerceIn(150, 600)
+         widthCm = prefs.i(PreferenceKeys.LORRY_WIDTH, 255).coerceIn(150, 400)
+         lengthCm = prefs.i(PreferenceKeys.LORRY_LENGTH, 1650).coerceIn(400, 3000)
+@@ -48,8 +52,9 @@ object Vehicle {
+ 
+     private fun f(v: Double) = String.format(Locale.US, "%.2f", v)
+ 
+-    /** TomTom's lorry mode (empty for a car). Weights in kilograms, sizes in metres. */
++    /** TomTom's motorcycle or lorry mode (empty for a car). Weights in kilograms, sizes in metres. */
+     fun tomtom(): String {
++        if (motorcycle) return "&travelMode=motorcycle" + tomtomTop()
+         if (!lorry) return tomtomTop()
+         val sb = StringBuilder("&travelMode=truck&vehicleCommercial=true")
+         sb.append("&vehicleHeight=").append(f(heightCm / 100.0))
+@@ -69,17 +74,18 @@ object Vehicle {
+             "&max_weight=" + f((weightT10 / 10.0).coerceAtMost(100.0))
+     }
+ 
+-    /** The offline router's way of travelling: "truck" with the lorry's measurements, or "auto" for a car. */
++    /** The offline router's way of travelling: "truck" with the lorry's measurements, "motorcycle", or "auto" for a car. */
+     fun valhalla(req: JSONObject) {
+         val topKmh = if (topSpeedMs > 0.0) Math.round(topSpeedMs * 3.6).toInt().coerceIn(10, 252) else 0
+         if (!lorry) {
+-            req.put("costing", "auto")
++            val costing = if (motorcycle) "motorcycle" else "auto"
++            req.put("costing", costing)
+             val options = JSONObject()
+             if (topKmh > 0) options.put("top_speed", topKmh)
+             // (avoiding motorways: Valhalla's strongest "keep off highways"; it still takes one where there's no other way)
+             if (avoidMotorways) options.put("use_highways", 0.0)
+             else OfflineRoadPreference.useHighways(preferMainRoads)?.let { options.put("use_highways", it) }
+-            if (options.length() > 0) req.put("costing_options", JSONObject().put("auto", options))
++            if (options.length() > 0) req.put("costing_options", JSONObject().put(costing, options))
+             return
+         }
+         req.put("costing", "truck")
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+index 1520f0f9..f4bd1536 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+@@ -756,12 +756,13 @@ private fun RoutesSection(prefs: Prefs, engine: NavEngine) {
+     }
+ }
+ 
+-/** Car or lorry; for a lorry its size and weight, which every route is then planned for (see Vehicle). */
++/** Car, motorcycle or lorry; for a lorry its size and weight, which every route is then planned for (see Vehicle). */
+ @Composable
+ private fun VehicleGroup(prefs: Prefs, imperial: Boolean) {
+-    val lorry = prefs.s(PreferenceKeys.VEHICLE, "car") == "lorry"
++    val kind = prefs.s(PreferenceKeys.VEHICLE, "car")
++    val lorry = kind == "lorry"
+     SGroup(L.t("Vehicle"), footer = if (lorry) L.t("Used by TomTom and offline routes, and by Mapbox for height, width and weight. Limits come from the map data, so some may be missing: always follow the road signs.") else null) {
+-        SChoice(L.t("Vehicle"), listOf("car" to L.t("Car"), "lorry" to L.t("Lorry")), if (lorry) "lorry" else "car",
++        SChoice(L.t("Vehicle"), listOf("car" to L.t("Car"), "motorcycle" to L.t("Motorcycle"), "lorry" to L.t("Lorry")), kind,
+             if (lorry) L.t("Routes avoid low bridges, weight limits and lorry bans for your size") else null) { prefs.put(PreferenceKeys.VEHICLE, it) }
+         // your top speed for arrival times (vans, lorries, towing), in the units you drive in (GitHub #134)
+         run {
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 4c0435ae..f3d5c91b 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -44,6 +44,13 @@ class ExternalLinksTest {
+         assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
+     }
+ 
++    @Test fun keepsOneTripOffMotorways() {
++        assertTrue(ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation&avoid=motorways")!!.noMotorways)
++        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&intent=start_navigation")!!.noMotorways)
++        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.noMotorways)
++        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways")!!.noMotorways)
++    }
++
+     @Test fun stopsTheTrip() {
+         val t = ExternalLinks.parse("geo:0,0?intent=stop_navigation")!!
+         assertTrue(t.stop)
+diff --git a/app/src/test/kotlin/com/headunit/launcher/FiddlyMathTest.kt b/app/src/test/kotlin/com/headunit/launcher/FiddlyMathTest.kt
+index c7a8518b..a1e1eca8 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/FiddlyMathTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/FiddlyMathTest.kt
+@@ -8,7 +8,7 @@ import org.junit.Test
+ 
+ /** The small calculations that are easy to get subtly wrong: lorry limits, prices, distances, camera directions. */
+ class FiddlyMathTest {
+-    @After fun backToCar() { Vehicle.lorry = false; Vehicle.heightCm = 400; Vehicle.widthCm = 255; Vehicle.lengthCm = 1650; Vehicle.weightT10 = 440; Vehicle.axleT10 = 115; Vehicle.hazmat = false }
++    @After fun backToCar() { Vehicle.lorry = false; Vehicle.motorcycle = false; Vehicle.avoidMotorways = false; Vehicle.topSpeedMs = 0.0; Vehicle.heightCm = 400; Vehicle.widthCm = 255; Vehicle.lengthCm = 1650; Vehicle.weightT10 = 440; Vehicle.axleT10 = 115; Vehicle.hazmat = false }
+ 
+     // ---- lorry limits read from OpenStreetMap ----
+     @Test fun heightsInMetres() {
+@@ -68,6 +68,14 @@ class FiddlyMathTest {
+         assertTrue(mb.contains("max_weight=44.00"))
+     }
+ 
++    @Test fun motorcycleAsksForItsOwnMode() {
++        Vehicle.motorcycle = true
++        assertEquals("&travelMode=motorcycle", Vehicle.tomtom())
++        assertEquals("", Vehicle.mapbox())
++        Vehicle.topSpeedMs = 100 / 3.6
++        assertEquals("&travelMode=motorcycle&vehicleMaxSpeed=100", Vehicle.tomtom())
++    }
++
+     @Test fun lorryHeightInFeetToo() {
+         assertEquals("4.20 m · 13′ 9″", Vehicle.heightText(420, true))
+         assertEquals("4.20 m", Vehicle.heightText(420, false))
+-- 
+2.56.1
+
