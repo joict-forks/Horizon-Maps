@@ -1,0 +1,135 @@
+From: fork-keeper
+Subject: [PATCH] Start and stop navigation from a link without a tap
+
+Home Assistant voice has to start and stop navigation on the motorcycle hands-free; upstream links only open the route choice.
+---
+diff --git a/INTEGRATION.md b/INTEGRATION.md
+index 0005e4138..7dc48d38d 100644
+--- a/INTEGRATION.md
++++ b/INTEGRATION.md
+@@ -52,6 +52,17 @@ val uri = Uri.parse("geo:0,0?q=51.5007,-0.1246(Westminster)&intent=add_a_stop")
+ 
+ When Horizon isn't navigating, the place is treated as the destination.
+ 
++### Start or stop without a tap
++
++For voice assistants and home automation. `intent=start_navigation` on a `geo:` link starts the fastest route straight away,
++with no route choice; a name or address goes to the best match. It replaces a trip already under way:
++
++```kotlin
++val uri = Uri.parse("geo:0,0?q=51.5014,-0.1419(Buckingham Palace)&intent=start_navigation")
++```
++
++`geo:0,0?intent=stop_navigation` ends the current trip.
++
+ ### Also accepted
+ 
+ - `android.intent.action.NAVIGATE` with a `geo:` link (what Google Assistant and Gemini send).
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index fc99e47eb..3a6a9b69f 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -7,7 +7,8 @@ import java.net.URLDecoder
+ 
+ /** A destination handed over by another app: exact coordinates, or text to search for. */
+ /** [addStop]: asked for as a stop on the way ("add a stop at …"), rather than as where to go instead. */
+-class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false)
++/** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place. */
++class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false)
+ 
+ /**
+  * Reads destinations shared from other apps: geo: links, google.navigation: links, Google Maps web links
+@@ -77,12 +78,15 @@ object ExternalLinks {
+             val label = q?.let { Regex("\\(([^)]*)\\)").find(it)?.groupValues?.get(1) }.orEmpty()
+             // Gemini / Google Assistant: intent=add_a_stop is "add a stop at …" (the next stop, keeping where you're going);
+             // without it (or intent=navigation) the place is the new destination
+-            val stop = param(text, "intent").equals("add_a_stop", true)
++            val intent = param(text, "intent")
++            if (intent.equals("stop_navigation", true)) return SharedTarget(null, "", null, stop = true)
++            val stop = intent.equals("add_a_stop", true)
++            val now = intent.equals("start_navigation", true)
+             val qp = ll(q)
+-            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop)
+-            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop)
++            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now)
++            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now)
+             val p = ll(text.removePrefix("geo:").substringBefore('?'))
+-            return if (p != null) SharedTarget(p, "Shared location", null, stop) else null
++            return if (p != null) SharedTarget(p, "Shared location", null, stop, now) else null
+         }
+         if (lower.startsWith("google.navigation:")) {
+             val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 0d0870b74..16b462c31 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -5256,9 +5256,31 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** Not a rest stop, picnic or play area, lay-by or car park (by its name, for search services that don't say which it is). */
+     private val notServices = Regex("apartment|flats|residen|picnic|play|rest ?area|rest stop|lay-?by|toilet|viewpoint|car ?park|parking|rastplatz|parkplatz|aire de repos|aire de pique|area di sosta|área de descanso|rustplaats|parkeerplaats", RegexOption.IGNORE_CASE)
+ 
++    /**
++     * A hands-free link (intent=start_navigation or stop_navigation): starts or ends the trip with nothing to tap. False when [t]
++     * isn't one. The other screen (phone or car) follows through [RouteSync].
++     */
++    fun handsFree(t: SharedTarget): Boolean {
++        if (t.stop) { if (route != null || dest != null || busy) endRoute(); return true }
++        if (!t.startNow) return false
++        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
++        val q = t.query?.trim().orEmpty()
++        val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
++        when {
++            t.pos != null -> go(Place(t.name, "Shared from another app", t.pos))
++            saved != null -> go(saved)
++            q.isNotEmpty() -> scope.launch {
++                val p = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++                if (p == null) toast(L.t("Couldn't find {0}", q), 4000) else go(p)
++            }
++        }
++        return true
++    }
++
+     /** A destination shared from another app: routes straight to coordinates, or puts text in the search box. */
+     fun openShared(t: SharedTarget) {
+         externalTick++
++        if (handsFree(t)) return
+         val p = t.pos
+         if (p != null) {
+             val pl = Place(t.name, "Shared from another app", p)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+index 6ec9232ca..dce5cc633 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+@@ -208,6 +208,7 @@ class CarNavSession : Session() {
+                 val ms = mapScreen ?: return@post
+                 if (holder.engine !== e) return@post
+                 try { ms.screenManager.popToRoot() } catch (x: Exception) { }
++                if (t != null && e.handsFree(t)) return@post
+                 val p = t?.pos
+                 val q = t?.query?.trim().orEmpty()
+                 val asStop = t?.addStop == true && e.driving()
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 0d54f97cb..4c0435ae8 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -33,4 +33,21 @@ class ExternalLinksTest {
+         assertEquals(51.5007, t.pos!!.lat, 1e-6)
+         assertEquals("Big Ben", t.name)
+     }
++
++    @Test fun startsWithoutATap() {
++        val t = ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation")!!
++        assertTrue(t.startNow)
++        assertFalse(t.addStop)
++        assertEquals("Big Ben", t.name)
++        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.startNow)
++        assertTrue(ExternalLinks.parse("geo:51.5007,-0.1246?intent=start_navigation")!!.startNow)
++        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
++    }
++
++    @Test fun stopsTheTrip() {
++        val t = ExternalLinks.parse("geo:0,0?intent=stop_navigation")!!
++        assertTrue(t.stop)
++        assertNull(t.pos)
++        assertFalse(ExternalLinks.parse("geo:0,0?q=Googleplex")!!.stop)
++    }
+ }

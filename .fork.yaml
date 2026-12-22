@@ -6,3 +6,6 @@ tags: ^v[0-9]+\.[0-9]+\.[0-9]+$
 consumers:
   - where: Pixel 7 via Obtainium
     what: Navigation app, planned; not installed yet
+patches:
+  - file: 0001-start-and-stop-navigation-from-a-link-wi.patch
+    why: Home Assistant voice has to start and stop navigation on the motorcycle hands-free; upstream links only open the route choice.
