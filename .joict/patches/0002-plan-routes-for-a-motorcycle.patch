@@ -1,4 +1,4 @@
-From 4aea43e7da989b339ea604900bfbec3353cb4de3 Mon Sep 17 00:00:00 2001
+From 79acfb3d6c8bc92a6d2bc3c5501ead66940b3b96 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Tue, 22 Dec 2026 21:06:49 +0100
 Subject: [PATCH] feat: plan routes for a motorcycle, and keep one trip off
@@ -8,15 +8,16 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
  INTEGRATION.md                                 |  2 ++
  .../com/headunit/launcher/ExternalLinks.kt     | 13 ++++++++-----
- .../kotlin/com/headunit/launcher/NavEngine.kt  |  6 ++++--
+ .../kotlin/com/headunit/launcher/NavEngine.kt  | 14 +++++++++-----
  .../com/headunit/launcher/OfflineRouter.kt     |  7 ++++++-
  .../main/kotlin/com/headunit/launcher/Prefs.kt |  2 +-
- .../kotlin/com/headunit/launcher/RouteSync.kt  |  4 +++-
+ .../kotlin/com/headunit/launcher/RouteSync.kt  |  7 ++++++-
  .../kotlin/com/headunit/launcher/Vehicle.kt    | 18 ++++++++++++------
+ .../com/headunit/launcher/ui/ImmersiveNav.kt   |  2 +-
  .../com/headunit/launcher/ui/SettingsScreen.kt |  7 ++++---
- .../com/headunit/launcher/ExternalLinksTest.kt |  7 +++++++
+ .../com/headunit/launcher/ExternalLinksTest.kt | 17 +++++++++++++++++
  .../com/headunit/launcher/FiddlyMathTest.kt    | 10 +++++++++-
- 10 files changed, 56 insertions(+), 20 deletions(-)
+ 11 files changed, 75 insertions(+), 24 deletions(-)
 
 diff --git a/INTEGRATION.md b/INTEGRATION.md
 index 7dc48d38..109e50d8 100644
@@ -65,21 +66,46 @@ index 3a6a9b69..c1dbb2c6 100644
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 1a1ead20..6419d776 100644
+index 1a1ead20..d3dee61f 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -3365,7 +3365,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -850,6 +850,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // the app was navigating a moment ago (Android restarted it, e.g. when the screen switched between day and night):
+                 // carry straight on, stops included, without asking
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
++                if (o.optBoolean("nomw") && RouteSync.current == null) RouteSync.noMotorwaysTo = d.pos
+                 val vs = o.optJSONArray("v")
+                 val stops = if (vs == null) emptyList() else (0 until vs.length()).mapNotNull { i -> try { val q = vs.getJSONObject(i); Place(q.optString("n"), q.optString("s"), LL(q.getDouble("la"), q.getDouble("lo"))) } catch (e: Exception) { null } }
+                 scope.launch {
+@@ -867,6 +868,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // carry on ("Resume trip" on the phone; on Android Auto a card that carries on by itself after a few seconds).
+                 // Not when you're already at the destination
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
++                if (o.optBoolean("nomw") && RouteSync.current == null) RouteSync.noMotorwaysTo = d.pos
+                 resume = d
+                 scope.launch {
+                     var n = 0
+@@ -3365,7 +3367,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // trip would otherwise start avoiding them near the end)
          if (to != null && (newTrip || mwFor?.let { Geo.dist(it, to) > 50.0 } != false)) { mwFor = to; mwTripM = from?.let { Geo.dist(it, to) } }
          val avoidMw = NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
 -            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM)
 +            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM) ||
-+            // (the link that started this trip asked for it; the route may end at the street entrance, a little way from the place itself)
-+            (to != null && RouteSync.noMotorwaysTo?.let { Geo.dist(it, to) < 300.0 } == true)
++            // (the link that started this trip asked for it)
++            (to != null && RouteSync.keepsOffMotorways(to))
          // areas to keep out of: roads you asked to avoid on this trip, and clean air zones when that is switched on
          // (a zone you start or finish in cannot be avoided, so it is left out)
          val rects = ArrayList<Pair<LL, LL>>(sessionAvoid)
-@@ -5269,7 +5271,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3887,7 +3891,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         navStartMs = System.currentTimeMillis(); navStartDist = tripDist
+         try { startDriven() } catch (e: Exception) { }
+         lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
+-        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("t", System.currentTimeMillis()).toString()) }
++        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("nomw", RouteSync.keepsOffMotorways(d.pos)).put("t", System.currentTimeMillis()).toString()) }
+         following = true
+         // Settings > Offline maps > Save every route's map: the Mapbox map along this route, kept for when signal drops
+         try { route?.let { r -> MapboxOffline.autoSaveRoute(ctx, prefs, offlineRouteName(), r.pts, onWifi()) } } catch (e: Throwable) { }
+@@ -5269,7 +5273,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val planning = routeJob?.isActive == true
          if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
          if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
@@ -88,6 +114,24 @@ index 1a1ead20..6419d776 100644
          val q = t.query?.trim().orEmpty()
          val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
          when {
+@@ -7714,7 +7718,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var lastBeat = 0L
+ 
+     /** "Not now" on the offer to carry on: it's forgotten. */
+-    fun forgetResume() { resume = null; prefs.put(PreferenceKeys.RESUME, "{}") }
++    fun forgetResume() { resume = null; if (route == null) RouteSync.noMotorwaysTo = null; prefs.put(PreferenceKeys.RESUME, "{}") }
+ 
+     /** A trip ended by itself while you were stopped part way (see onPosition): kept as paused, to offer for 3 hours (#pc4096). */
+     private fun keepPaused(saved: String) {
+@@ -7733,7 +7737,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val d = dest ?: return
+         try {
+             val o = org.json.JSONObject(prefs.s(PreferenceKeys.RESUME, "{}"))
+-            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("b", now)
++            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("nomw", RouteSync.keepsOffMotorways(d.pos)).put("b", now)
+             if (!o.has("t")) o.put("t", now)
+             val a = org.json.JSONArray()
+             for (v in via) a.put(org.json.JSONObject().put("n", v.name).put("s", v.sub).put("la", v.pos.lat).put("lo", v.pos.lon))
 diff --git a/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt b/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt
 index f41b70d8..658ee657 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/OfflineRouter.kt
@@ -127,19 +171,22 @@ index 3a1b4600..de2c8ba8 100644
      const val VEHICLE = "vehicle"
      /** Top speed for arrival times (GitHub #134): the number, and whether it's in "mph" or "kmh"; 0 = off. */
 diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
-index 9cbc4a42..ca89bb2d 100644
+index 9cbc4a42..c5c66ba0 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
-@@ -16,6 +16,8 @@ object RouteSync {
+@@ -16,6 +16,11 @@ object RouteSync {
      /** The trip under way (destination and stops), so an engine that starts later joins it. */
      @Volatile var current: Pair<Place, List<Place>>? = null
          private set
 +    /** Where a trip that keeps off motorways goes, when the link that started it asked for that (null otherwise). */
 +    @Volatile var noMotorwaysTo: LL? = null
++
++    /** Whether the trip to [to] keeps off motorways for that link (the route may end at the street entrance, a little way from the place itself). */
++    fun keepsOffMotorways(to: LL): Boolean = noMotorwaysTo?.let { Geo.dist(it, to) < 300.0 } == true
  
      /** True while an Android Auto screen is connected (for the phone's "navigating on your car" screen). */
      var carOn by androidx.compose.runtime.mutableStateOf(false)
-@@ -80,7 +82,7 @@ object RouteSync {
+@@ -80,7 +85,7 @@ object RouteSync {
      fun ended(from: NavEngine) {
          // an engine that has already left (the car screen being unplugged) doesn't end the phone's trip
          if (applying || synchronized(engines) { from !in engines }) return
@@ -214,6 +261,19 @@ index 819540c1..ab567eed 100644
              return
          }
          req.put("costing", "truck")
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index c1a060b7..e0b8d051 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -3025,7 +3025,7 @@ private fun ImmQuick(engine: NavEngine, showSaved: Boolean = true, listAlways: B
+                     Text(L.t("Resume trip to {0}", rp.name), color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                     Text(L.t("You hadn't arrived when the app closed"), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+                 }
+-                Icon(Icons.Rounded.Close, L.t("Dismiss"), tint = Color.White, modifier = Modifier.padding(start = 8.dp).size(24.dp).clickable { engine.resume = null; engine.prefs.put(PreferenceKeys.RESUME, "{}") })
++                Icon(Icons.Rounded.Close, L.t("Dismiss"), tint = Color.White, modifier = Modifier.padding(start = 8.dp).size(24.dp).clickable { engine.forgetResume() })
+             }
+         }
+         // predictive destination with the live journey time (checked again every few minutes while the map is idle)
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
 index 1520f0f9..f4bd1536 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
@@ -236,10 +296,10 @@ index 1520f0f9..f4bd1536 100644
          // your top speed for arrival times (vans, lorries, towing), in the units you drive in (GitHub #134)
          run {
 diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
-index 4c0435ae..f3d5c91b 100644
+index 4c0435ae..e833c69b 100644
 --- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
 +++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
-@@ -44,6 +44,13 @@ class ExternalLinksTest {
+@@ -44,6 +44,23 @@ class ExternalLinksTest {
          assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
      }
  
@@ -248,6 +308,16 @@ index 4c0435ae..f3d5c91b 100644
 +        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&intent=start_navigation")!!.noMotorways)
 +        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.noMotorways)
 +        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways")!!.noMotorways)
++    }
++
++    @Test fun onlyThatTripKeepsOffMotorways() {
++        val there = LL(52.2112, 5.9699)
++        try {
++            assertFalse(RouteSync.keepsOffMotorways(there))
++            RouteSync.noMotorwaysTo = there
++            assertTrue(RouteSync.keepsOffMotorways(LL(52.2121, 5.9699)))
++            assertFalse(RouteSync.keepsOffMotorways(LL(52.2212, 5.9699)))
++        } finally { RouteSync.noMotorwaysTo = null }
 +    }
 +
      @Test fun stopsTheTrip() {

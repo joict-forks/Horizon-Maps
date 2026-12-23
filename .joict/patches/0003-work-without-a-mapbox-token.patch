@@ -1,4 +1,4 @@
-From cadcbeb19e3fda90c4676c83bb35760f7c55d7e1 Mon Sep 17 00:00:00 2001
+From f495e5a10ddc827eb7df3a352b4ffc74870945f2 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 11:35:57 +0100
 Subject: [PATCH] feat: work without a Mapbox token
@@ -14,10 +14,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  2 files changed, 7 insertions(+), 5 deletions(-)
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 6419d776..da6411fc 100644
+index d3dee61f..119e89d0 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -1585,11 +1585,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1587,11 +1587,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          OfflineServer.stop()
          // (a Mapbox token that Mapbox turned down counts as none: OpenStreetMap's map shows instead of a blank one)
          val src0 = prefs.mapSource()
