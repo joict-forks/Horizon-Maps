@@ -36,7 +36,7 @@ patches:
   - file: 0014-draw-the-route-after-the-next-stop-faint.patch
     why: On a trip with stops the whole route was drawn equally bright, so where it passes the same place twice the user couldn't see which way to go now.
   - file: 0015-don-t-start-a-trip-from-a-rough-position.patch
-    why: When Android Auto connected, the GPS started again with a position hundreds of metres out, and the trip began in another street.
+    why: When Android Auto connected, the GPS started again with a position hundreds of metres out, and the trip began in another street. Standing still at home, it also began on the street behind the house.
   - file: 0016-draw-lane-arrows-and-lane-strips-without.patch
     why: Arrows of lanes you don't need and the green strip before a turn showed brighter joints where their pieces met.
   - file: 0017-keep-signs-on-the-map-from-shrinking-for.patch
