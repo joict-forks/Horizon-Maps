@@ -1,17 +1,18 @@
-From 2dd1f4e7f71ef439cfe38e2e9654bdd06db2ca16 Mon Sep 17 00:00:00 2001
+From 24c894cfefc5920ccbbbe99fa263b0ac8379c82c Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 15:41:01 +0100
 Subject: [PATCH] feat: start a trip with stops from a link
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- .../com/headunit/launcher/ExternalLinks.kt    | 22 +++++++---
- .../kotlin/com/headunit/launcher/NavEngine.kt | 41 +++++++++++++++----
- .../headunit/launcher/ExternalLinksTest.kt    | 14 +++++++
- 3 files changed, 64 insertions(+), 13 deletions(-)
+ .../com/headunit/launcher/ExternalLinks.kt    | 30 ++++++++++--
+ .../main/kotlin/com/headunit/launcher/Geo.kt  |  6 ++-
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 48 +++++++++++++++----
+ .../headunit/launcher/ExternalLinksTest.kt    | 25 ++++++++++
+ 4 files changed, 92 insertions(+), 17 deletions(-)
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
-index 10198eb1..2c1875f4 100644
+index 10198eb1..d728db40 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
 @@ -9,9 +9,13 @@ import java.net.URLDecoder
@@ -30,7 +31,7 @@ index 10198eb1..2c1875f4 100644
  
  /**
   * Reads destinations shared from other apps: geo: links, google.navigation: links, Google Maps web links
-@@ -22,6 +26,13 @@ object ExternalLinks {
+@@ -22,6 +26,21 @@ object ExternalLinks {
      private val placeRe = Regex("!3d(-?\\d+\\.\\d+)!4d(-?\\d+\\.\\d+)")
      private val atRe = Regex("@(-?\\d+\\.\\d+),(-?\\d+\\.\\d+)")
      private val urlRe = Regex("https?://\\S+")
@@ -41,10 +42,18 @@ index 10198eb1..2c1875f4 100644
 +        val p = ll(s)
 +        if (p != null) LinkStop(labelRe.find(s)?.groupValues?.get(1).orEmpty().ifBlank { "Stop" }, p, "") else LinkStop(s, null, s)
 +    }
++
++    /** The one of the places [found] for [query] to take when nobody is there to choose: the town called that ("Doorn, Utrechtse
++     *  Heuvelrug" for "Doorn"), or else the first with exactly that name (not the nearer "Doornburglaan"), or else the first. */
++    fun best(query: String, found: List<Place>): Place? {
++        val q = query.trim()
++        val exact = found.filter { it.name.trim().equals(q, true) || it.name.substringBefore(',').trim().equals(q, true) }
++        return exact.firstOrNull { it.town } ?: exact.firstOrNull() ?: found.firstOrNull()
++    }
  
      /** Text or link carried by an intent, or null when it is not a destination. */
      fun textOf(i: Intent?): String? {
-@@ -88,11 +99,12 @@ object ExternalLinks {
+@@ -88,11 +107,12 @@ object ExternalLinks {
              val change = intent.equals("change_trip", true)
              val asked = if (now || change) TripSettings.read(param(text, "avoid"), param(text, "set")) else TripSettings.Asked(emptyMap(), emptyList())
              if (change) return SharedTarget(null, "", null, settings = asked.asked, refused = asked.refused, change = true)
@@ -60,8 +69,32 @@ index 10198eb1..2c1875f4 100644
          }
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index d5bd2d96..e1b55cf7 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -26,7 +26,9 @@ data class Step(val off: Double, val maneuver: String, val street: String, val m
+  * A place found or saved. [web]: its website when the search gave one (for its logo; not saved with favourites). [onStreet]: the
+  * search service gave the point on the street in front of it (an address's entrance), so it needn't be looked for again.
+  */
+-data class Place(val name: String, val sub: String, val pos: LL, val web: String = "", val onStreet: Boolean = false) {
++data class Place(val name: String, val sub: String, val pos: LL, val web: String = "", val onStreet: Boolean = false,
++    /** A town, village or part of one, rather than something in it with the same name. */
++    val town: Boolean = false) {
+     /** "28 wrengardens" for "28 Wren Gardens, Alder Holt": the house number and street, to tell one address from two. Blank when not an address. */
+     // (worked out once per place: search results are compared with each other many times as you type)
+     val addressKey: String by lazy {
+@@ -295,7 +297,7 @@ object TomTomRest {
+                 if (!onStreet || ep.optString("type") == "main") { at = LL(la, lo); onStreet = true }
+                 if (ep.optString("type") == "main") break
+             }
+-            val p = Place(name, sub, at, poi?.optString("url").orEmpty(), onStreet)
++            val p = Place(name, sub, at, poi?.optString("url").orEmpty(), onStreet, town = x.optString("entityType").startsWith("Municipality"))
+             if (out.none { it.name == p.name && Geo.dist(it.pos, p.pos) < 60 }) out += p
+         }
+     }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index f89d42e7..0f353218 100644
+index f89d42e7..9010bb0d 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -30,6 +30,9 @@ import kotlin.math.hypot
@@ -74,7 +107,26 @@ index f89d42e7..0f353218 100644
  class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding) : LocationListener {
      private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
      /** Place searches run here, apart from everything else, so one stuck on a slow server can just be left behind. */
-@@ -3827,7 +3830,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -2030,7 +2033,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** "Add a stop at …" by voice, with only a name or address to go on: the best match is added (or gone to, with no route). */
+     fun addStopByQuery(q: String) {
+         scope.launch {
+-            val p = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++            val p = findBest(q)
+             if (p == null) toast(L.t("Couldn't find {0}", q), 4000)
+             else if (driving()) addStop(p, next = true) else startRoute(p)
+         }
+@@ -2987,6 +2990,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         ContactSearch.merge(q, typed = false, people.await(), rest)
+     }
+ 
++    /** The place to take for [q] when there's no list to choose from (a link, a voice assistant), or null when nothing is found. */
++    private suspend fun findBest(q: String): Place? = try { ExternalLinks.best(q, findPlaces(q)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++
+     private suspend fun findPlaces(q: String, near: LL?): List<Place> {
+         if (!online()) return offlineMatches(q, near)
+         // (free search: the downloaded lists first, as in the main search)
+@@ -3827,7 +3833,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** A voice assistant has just sent a destination: the route planned for it next is held for a tap. */
      fun voiceAsked() { voiceAskedAt = android.os.SystemClock.elapsedRealtime() }
  
@@ -84,7 +136,7 @@ index f89d42e7..0f353218 100644
          // (a re-plan of the same trip keeps what it was; a new destination is held only when it came from an assistant a moment ago)
          if (!keepVia) { voiceHold = voiceAskedAt > 0L && android.os.SystemClock.elapsedRealtime() - voiceAskedAt < 60_000L && !startNow; voiceAskedAt = 0L }
          // (a drive somewhere ends any walk you're on, and a new destination starts on Drive: a re-plan of the same trip keeps
-@@ -3847,7 +3851,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3847,7 +3854,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (!fromTrack && !keepVia) stopTrackDrive()
          syncRoutePrefs(fix?.pos ?: map.center(), to.pos, newTrip = !keepVia)
          resume = null
@@ -93,7 +145,7 @@ index f89d42e7..0f353218 100644
          if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); dropTripSettings(); return }
          val from = fix?.pos ?: map.center() ?: run { dropTripSettings(); return }
          if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
-@@ -3938,7 +3942,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3938,7 +3945,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                      // problem report (Connection problems)
                      toast(if (online()) L.t("Weak signal: the route service couldn't be reached. Trying again by itself…") + NetHealth.clockHint()
                          else L.t("No signal: this route will start by itself as soon as there is a connection"), 6000)
@@ -102,7 +154,7 @@ index f89d42e7..0f353218 100644
                  } else { toast(L.t("Route failed: {0}", m), 6000); if (route == null) dropTripSettings() }
              } finally { if (routeJob === coroutineContext[Job]) busy = false }
          }
-@@ -5384,15 +5388,36 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5384,15 +5391,35 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val planning = routeJob?.isActive == true
          if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
          if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
@@ -112,7 +164,6 @@ index f89d42e7..0f353218 100644
 +            RouteSync.trip = TripSettings.change(null, p.pos, t.settings); startRoute(p, startNow = true, stops = stops)
 +            val notes = listOfNotNull(if (missed.isEmpty()) null else L.t("Left out, not found: {0}", missed.joinToString(", ")), refused)
 +            if (notes.isNotEmpty()) toast(notes.joinToString("\n"), 7000) }
-+        suspend fun find(q: String): Place? = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
 +        fun homeOrWork(q: String) = q.equals("home", true) || q.equals("work", true)
          val q = t.query?.trim().orEmpty()
 -        val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
@@ -121,7 +172,7 @@ index f89d42e7..0f353218 100644
 +        // (every place is looked up first, so the route is planned once, with all of its stops)
 +        if (t.stops.isNotEmpty()) {
 +            routeJob = scope.launch {
-+                val to = t.pos?.let { Place(t.name, "Shared from another app", it) } ?: saved ?: if (q.isEmpty() || homeOrWork(q)) null else find(q)
++                val to = t.pos?.let { Place(t.name, "Shared from another app", it) } ?: saved ?: if (q.isEmpty() || homeOrWork(q)) null else findBest(q)
 +                if (to == null) { toast(L.t("Couldn't find {0}", q), 4000); return@launch }
 +                val stops = ArrayList<Place>(); val missed = ArrayList<String>()
 +                for (s in t.stops) {
@@ -129,7 +180,7 @@ index f89d42e7..0f353218 100644
 +                        stops.size >= MAX_LINK_STOPS -> null
 +                        s.pos != null -> Place(s.name, "Shared from another app", s.pos)
 +                        homeOrWork(s.query) -> places.slot(s.query.lowercase())
-+                        else -> find(s.query)
++                        else -> findBest(s.query)
 +                    }
 +                    if (p != null) stops += p else missed += s.name
 +                }
@@ -140,15 +191,25 @@ index f89d42e7..0f353218 100644
              saved != null -> go(saved)
              q.isNotEmpty() -> routeJob = scope.launch {
 -                val p = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
-+                val p = find(q)
++                val p = findBest(q)
                  if (p == null) toast(L.t("Couldn't find {0}", q), 4000) else go(p)
              }
          }
+@@ -8233,7 +8260,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         }
+         val atDoor = f0 != null && dNow != null && Geo.dist(f0.pos, dNow.pos) < 40.0 && f0.speed <= 1.5 && simMode == 0
+         if (!atDoor) atDoorSince = 0L else if (atDoorSince == 0L) atDoorSince = nowP
+-        val atEnd = (nearEnd || parked || (atDoor && nowP - atDoorSince > 15_000L)) &&
++        // (with stops still to come, standing near the destination is the start of a round trip, not its end)
++        val atEnd = (nearEnd || (via.isEmpty() && (parked || (atDoor && nowP - atDoorSince > 15_000L)))) &&
+             NavigationPolicy.mayDeclareArrival(isCar, RouteSync.carConnected(), simMode != 0, navStartMs, liveFixAt)
+         if (atEnd && said.add("end")) {
+             toast(L.t("You have arrived"), 5000)
 diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
-index 19b0b5ff..fd0a9d1c 100644
+index 19b0b5ff..0c0ce60f 100644
 --- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
 +++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
-@@ -73,6 +73,20 @@ class ExternalLinksTest {
+@@ -73,6 +73,31 @@ class ExternalLinksTest {
          assertEquals(mapOf("avoid_motorway" to "false", "soundmode" to null), t.settings)
      }
  
@@ -164,6 +225,17 @@ index 19b0b5ff..fd0a9d1c 100644
 +        assertTrue(ExternalLinks.parse(bigBen)!!.stops.isEmpty())
 +        // only a link that starts the trip by itself takes them
 +        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&stops=Zeist")!!.stops.isEmpty())
++    }
++
++    @Test fun takesTheTownOrTheExactNameOverANearerOne() {
++        fun p(name: String, town: Boolean = false) = Place(name, "", LL(52.0, 5.0), town = town)
++        val street = p("Doornburglaan, 3554 EP Utrecht"); val shop = p("Doorn"); val town = p("Doorn, Utrechtse Heuvelrug", town = true)
++        assertEquals(town, ExternalLinks.best("doorn ", listOf(street, shop, town)))
++        assertEquals(shop, ExternalLinks.best("Doorn", listOf(street, shop)))
++        val nearest = p("Albert Heijn"); val further = Place("Albert Heijn", "further", LL(52.1, 5.0))
++        assertEquals(nearest, ExternalLinks.best("Albert Heijn", listOf(nearest, further)))
++        assertEquals(street, ExternalLinks.best("Doornburglaan 2", listOf(street, town)))
++        assertNull(ExternalLinks.best("Zeist", emptyList()))
 +    }
 +
      @Test fun stopsTheTrip() {
