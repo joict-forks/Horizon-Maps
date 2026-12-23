@@ -21,3 +21,5 @@ patches:
     why: The user dislikes the phone's standard voice and wants to pick another one for navigation only.
   - file: 0007-say-directions-with-recordings-that-come.patch
     why: The user finds the phone's own voices dated and approved two calm Dutch voices, a man and a woman, recorded once beforehand so that directions cost nothing and work offline.
+  - file: 0008-only-avoid-a-closed-road-that-the-route.patch
+    why: A closed side street that only touches the route made the app say "road closed" and plan another route, often right after the start.
