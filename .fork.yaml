@@ -19,3 +19,5 @@ patches:
     why: TomTom's directions follow its older map, so the route line lay beside the road on the OpenStreetMap map, most visibly on roundabouts.
   - file: 0006-choose-the-voice-for-directions-in-the-a.patch
     why: The user dislikes the phone's standard voice and wants to pick another one for navigation only.
+  - file: 0007-say-directions-with-recordings-that-come.patch
+    why: The user finds the phone's own voices dated and approved two calm Dutch voices, a man and a woman, recorded once beforehand so that directions cost nothing and work offline.
