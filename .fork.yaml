@@ -23,3 +23,5 @@ patches:
     why: The user finds the phone's own voices dated and approved two calm Dutch voices, a man and a woman, recorded once beforehand so that directions cost nothing and work offline.
   - file: 0008-only-avoid-a-closed-road-that-the-route.patch
     why: A closed side street that only touches the route made the app say "road closed" and plan another route, often right after the start.
+  - file: 0009-find-a-contact-s-address-by-name-in-the.patch
+    why: The user wants to navigate to people by name, and upstream's search only knows places and addresses.
