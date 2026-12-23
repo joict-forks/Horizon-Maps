@@ -1,0 +1,290 @@
+From e7dfbc3f39d181a166c731ebddd7d127ebf28bed Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 16:31:30 +0100
+Subject: [PATCH] fix: draw other routes only on roads of their own
+
+A route shown as an alternative was drawn whole from where it first left yours. On a trip with stops, which can pass the same roundabout more than once, its slightly different line for the shared roads showed as loose ends across the junction. Shared stretches are now left out, also between two alternatives, and each line starts on the one it leaves.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdiPqc6yeYstpbyeVo4
+---
+ .../kotlin/com/headunit/launcher/AltLines.kt  | 129 ++++++++++++++++++
+ .../com/headunit/launcher/MapBinding.kt       |  35 ++++-
+ .../com/headunit/launcher/AltLinesTest.kt     |  67 +++++++++
+ 3 files changed, 224 insertions(+), 7 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/AltLines.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/AltLinesTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/AltLines.kt b/app/src/main/kotlin/com/headunit/launcher/AltLines.kt
+new file mode 100644
+index 00000000..1c5b9b75
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/AltLines.kt
+@@ -0,0 +1,129 @@
++package com.headunit.launcher
++
++import kotlin.math.abs
++import kotlin.math.ceil
++import kotlin.math.cos
++import kotlin.math.floor
++import kotlin.math.hypot
++
++/**
++ * The stretches of the other routes worth drawing. Each route comes with its own slightly different line for the same road, so
++ * where two share a road (a roundabout passed twice on a trip with stops, say) both lines showed, tangled up.
++ */
++internal object AltLines {
++    private const val SIDE = 9.0          // closer than this and going the same way (or straight back) is the same road
++    private const val STEP = 5.0          // how finely a line is compared (m)
++    private const val MIN_SHARED = 25.0   // a shorter touch, like a crossing, leaves no gap in the line
++    private const val MIN_OWN = 80.0      // a shorter stretch between two shared ones is only another way round a junction
++    private const val CELL = 40.0
++
++    /** For each of [alts], in order, its stretches that are on neither [main] nor an earlier one of [alts]. */
++    fun own(main: List<LL>, alts: List<List<LL>>): List<List<List<LL>>> {
++        val origin = main.firstOrNull() ?: alts.firstOrNull { it.isNotEmpty() }?.first() ?: return alts.map { emptyList() }
++        val shown = Roads(origin)
++        shown.add(main)
++        return alts.map { alt -> cut(alt, shown).also { shown.add(alt) } }
++    }
++
++    private fun cut(alt: List<LL>, shown: Roads): List<List<LL>> {
++        if (alt.size < 2) return emptyList()
++        // the line in short pieces, each on a road already shown or not
++        val pts = ArrayList<LL>(); val shared = ArrayList<Boolean>(); val len = ArrayList<Double>()
++        pts += alt[0]
++        for (i in 1 until alt.size) {
++            val a = alt[i - 1]; val b = alt[i]
++            val d = shown.dist(a, b)
++            if (d < 0.05) continue
++            val n = ceil(d / STEP).toInt()
++            for (k in 1..n) {
++                val q = if (k == n) b else mix(a, b, k.toDouble() / n)
++                shared += shown.near(mix(a, b, (k - 0.5) / n), a, b) != null
++                len += d / n
++                pts += q
++            }
++        }
++        if (shared.isEmpty()) return emptyList()
++        // (it sets off from a road already shown, so a short touch there does count)
++        flip(shared, len, true, MIN_SHARED) { from, _ -> from > 0 }
++        flip(shared, len, false, MIN_OWN) { from, to -> from > 0 && to < shared.size }
++        val out = ArrayList<List<LL>>()
++        var i = 0
++        while (i < shared.size) {
++            if (shared[i]) { i++; continue }
++            var j = i
++            while (j < shared.size && !shared[j]) j++
++            val line = ArrayList<LL>(j - i + 3)
++            // both ends run up to the line they meet
++            if (i > 0) shown.near(pts[i], null, null)?.let { line += it }
++            for (k in i..j) line += pts[k]
++            if (j < shared.size) shown.near(pts[j], null, null)?.let { line += it }
++            out += line
++            i = j
++        }
++        return out
++    }
++
++    /** Turns runs of [value] shorter than [min] metres into the other, where [where] (from, to) allows it. */
++    private fun flip(marks: ArrayList<Boolean>, len: List<Double>, value: Boolean, min: Double, where: (Int, Int) -> Boolean) {
++        var i = 0
++        while (i < marks.size) {
++            if (marks[i] != value) { i++; continue }
++            var j = i; var m = 0.0
++            while (j < marks.size && marks[j] == value) { m += len[j]; j++ }
++            if (m < min && where(i, j)) for (k in i until j) marks[k] = !value
++            i = j
++        }
++    }
++
++    private fun mix(a: LL, b: LL, t: Double) = LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t)
++
++    /** The lines already on the map, in squares so the nearest is found without going through all of them. */
++    private class Roads(private val origin: LL) {
++        private val ky = 110574.0
++        private val kx = cos(Math.toRadians(origin.lat)) * 111320.0
++        private val cells = HashMap<Long, ArrayList<DoubleArray>>()
++
++        private fun x(p: LL) = (p.lon - origin.lon) * kx
++        private fun y(p: LL) = (p.lat - origin.lat) * ky
++        private fun cell(v: Double) = floor(v / CELL).toInt()
++        private fun key(cx: Int, cy: Int) = (cx.toLong() shl 32) xor (cy.toLong() and 0xffffffffL)
++
++        fun dist(a: LL, b: LL) = hypot(x(b) - x(a), y(b) - y(a))
++
++        fun add(line: List<LL>) {
++            for (i in 1 until line.size) {
++                val ax = x(line[i - 1]); val ay = y(line[i - 1]); val bx = x(line[i]); val by = y(line[i])
++                val l = hypot(bx - ax, by - ay)
++                if (l < 0.05) continue
++                val seg = doubleArrayOf(ax, ay, bx, by)
++                // (a long straight is entered in every square it passes)
++                val n = ceil(l / (CELL / 2)).toInt()
++                var last = Long.MIN_VALUE
++                for (k in 0..n) {
++                    val c = key(cell(ax + (bx - ax) * k / n), cell(ay + (by - ay) * k / n))
++                    if (c != last) { cells.getOrPut(c) { ArrayList() } += seg; last = c }
++                }
++            }
++        }
++
++        /** The nearest place to [p] on a line within [SIDE], running along [a] to [b] when those are given; null when there is none. */
++        fun near(p: LL, a: LL?, b: LL?): LL? {
++            val px = x(p); val py = y(p)
++            var ux = 0.0; var uy = 0.0
++            if (a != null && b != null) { val l = dist(a, b); ux = (x(b) - x(a)) / l; uy = (y(b) - y(a)) / l }
++            var best = SIDE; var at: LL? = null
++            for (cx in cell(px) - 1..cell(px) + 1) for (cy in cell(py) - 1..cell(py) + 1) {
++                for (s in cells[key(cx, cy)] ?: continue) {
++                    val dx = s[2] - s[0]; val dy = s[3] - s[1]
++                    val l2 = dx * dx + dy * dy
++                    if (a != null && abs(dx * ux + dy * uy) < 0.75 * Math.sqrt(l2)) continue
++                    val t = (((px - s[0]) * dx + (py - s[1]) * dy) / l2).coerceIn(0.0, 1.0)
++                    val qx = s[0] + dx * t; val qy = s[1] + dy * t
++                    val d = hypot(px - qx, py - qy)
++                    if (d < best) { best = d; at = LL(origin.lat + qy / ky, origin.lon + qx / kx) }
++                }
++            }
++            return at
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+index cf4ca67e..d84b1301 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+@@ -4386,9 +4386,20 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+ 
+     private fun pushRoute() {
+         setLine(main)
+-        src("dl-alts")?.featureCollection(FeatureCollection.fromFeatures(ArrayList(alts.filter { it.size >= 2 }.map { line(it) })))
++        val lines = alts
++        if (lines.isEmpty()) { altsToken++; src("dl-alts")?.featureCollection(empty()); return }
++        val token = ++altsToken; val from = main
++        altWork.execute {
++            val fs = try { AltLines.own(from, lines).flatten().filter { it.size >= 2 }.map { line(it) } } catch (e: Exception) { return@execute }
++            main0.post { if (token == altsToken) src("dl-alts")?.featureCollection(FeatureCollection.fromFeatures(ArrayList(fs))) }
++        }
+     }
+ 
++    // works out which stretches of the other routes to draw, off the main thread; a newer request makes an older one void
++    private val altWork = java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "alt-lines").apply { isDaemon = true } }
++    private var altsToken = 0
++    private var liveToken = 0
++
+     private var hazards: List<Pair<LL, Int>> = emptyList()
+     /** Map icons by kind: camera, roadworks, closure, police, accident, hazard, breakdown, mobile camera, traffic jam. */
+     private val hazardNames = arrayOf("dl-hz-cam", "dl-hz-work", "dl-hz-closed", "dl-hz-police", "dl-hz-accident", "dl-hz-hazard", "dl-hz-breakdown", "dl-hz-mobilecam", "dl-hz-traffic")
+@@ -4748,11 +4759,21 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+ 
+     private fun pushLive() {
+         if (style == null) return
+-        try {
+-            val fl = ArrayList<Feature>()
+-            liveLines.forEachIndexed { i, l -> if (l.size >= 2) fl += line(l).also { it.addNumberProperty("i", i) } }
+-            src("dl-live-alts")?.featureCollection(FeatureCollection.fromFeatures(fl))
+-        } catch (e: Exception) { }
++        val lines = liveLines; val token = ++liveToken
++        if (lines.isEmpty()) src("dl-live-alts")?.featureCollection(empty())
++        else {
++            // (the one tapped goes first, so it is drawn whole where it shares a road with another)
++            val from = main; val order = lines.indices.sortedBy { if (it == pickedLive) 0 else 1 }
++            altWork.execute {
++                val fl = ArrayList<Feature>()
++                try {
++                    AltLines.own(from, order.map { lines[it] }).forEachIndexed { k, own ->
++                        for (l in own) if (l.size >= 2) fl += line(l).also { it.addNumberProperty("i", order[k]) }
++                    }
++                } catch (e: Exception) { return@execute }
++                main0.post { if (token == liveToken) src("dl-live-alts")?.featureCollection(FeatureCollection.fromFeatures(fl)) }
++            }
++        }
+         stylePicked()
+         pushCards()
+     }
+@@ -4761,7 +4782,7 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+     private var pickedLive = -1
+ 
+     /** Shows which other route has been tapped once ([i] its number; -1 for none). */
+-    fun setPickedAlt(i: Int) { main0.post { if (pickedLive != i) { pickedLive = i; stylePicked() } } }
++    fun setPickedAlt(i: Int) { main0.post { if (pickedLive != i) { pickedLive = i; pushLive() } } }
+ 
+     private fun stylePicked() {
+         val ly = layer("dl-live-alts-line") as? LineLayer ?: return
+diff --git a/app/src/test/kotlin/com/headunit/launcher/AltLinesTest.kt b/app/src/test/kotlin/com/headunit/launcher/AltLinesTest.kt
+new file mode 100644
+index 00000000..5294eb01
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/AltLinesTest.kt
+@@ -0,0 +1,67 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class AltLinesTest {
++    private val lat0 = 52.1
++    private val kx = Math.cos(Math.toRadians(lat0)) * 111320.0
++    private fun p(x: Double, y: Double) = LL(lat0 + y / 110574.0, 5.08 + x / kx)
++    private fun len(l: List<LL>) = (1 until l.size).sumOf { Geo.dist(l[it - 1], l[it]) }
++    private fun gap(line: List<LL>, q: LL) = Geo.dist(MapRouteGeometry.projectOn(line, q)?.second ?: LL(0.0, 0.0), q)
++
++    /** Round a roundabout of 20 m at 0,0 (anticlockwise, degrees from east), drawn [off] metres to the side. */
++    private fun ring(from: Int, to: Int, off: Double) = (from..to step 15).map { val a = Math.toRadians(it.toDouble()); p(20 * Math.cos(a) + off, 20 * Math.sin(a) + off) }
++
++    // in from the south, three quarters round and out to the west; to a stop there, and back through it to the east
++    private val main = listOf(p(5.0, -300.0)) + ring(-75, 165, 0.0) + listOf(p(-400.0, 5.0), p(-400.0, -5.0)) + ring(195, 345, 0.0) + listOf(p(600.0, -5.0))
++
++    @Test fun aRoadTakenTogetherAgainLaterIsNotDrawnTwice() {
++        // the same trip on slightly different lines, leaving for good 300 m down the road to the east
++        val alt = listOf(p(7.0, -300.0)) + ring(-75, 165, 2.0) + listOf(p(-400.0, 7.0), p(-400.0, -3.0)) + ring(195, 345, 2.0) +
++            listOf(p(300.0, -3.0), p(300.0, -900.0))
++        val own = AltLines.own(main, listOf(alt)).single()
++        assertEquals(1, own.size)
++        assertEquals(900.0, len(own[0]), 15.0)
++        // nothing is left on the roundabout, and it starts right on the line it leaves
++        assertTrue(own[0].all { Geo.dist(it, p(0.0, 0.0)) > 100.0 })
++        assertEquals(0.0, gap(main, own[0].first()), 0.1)
++    }
++
++    @Test fun anotherWayRoundAJunctionIsNotDrawn() {
++        // turns left before the roundabout's far side, so a short piece of it is its own
++        val alt = listOf(p(5.0, -300.0), p(5.0, -20.0), p(-20.0, 0.0), p(-20.0, 5.0), p(-400.0, 5.0))
++        assertEquals(emptyList<List<LL>>(), AltLines.own(main, listOf(alt)).single())
++    }
++
++    @Test fun leavingOnTheRoundaboutStaysJoinedUp() {
++        val alt = ring(0, 75, 2.0) + listOf(p(5.0, 900.0))
++        val own = AltLines.own(main, listOf(alt)).single().single()
++        assertEquals(0.0, gap(main, own.first()), 0.1)
++        assertEquals(alt.last(), own.last())
++    }
++
++    @Test fun aCrossingLeavesNoGap() {
++        val alt = listOf(p(200.0, -500.0), p(200.0, 500.0))
++        assertEquals(len(alt), len(AltLines.own(main, listOf(alt)).single().single()), 0.1)
++    }
++
++    @Test fun twoOtherWaysShareOneLine() {
++        val one = listOf(p(5.0, 0.0), p(5.0, 2000.0))
++        val two = listOf(p(7.0, 0.0), p(7.0, 1000.0), p(900.0, 1000.0))
++        val own = AltLines.own(main, listOf(one, two))
++        assertEquals(893.0, own[1].sumOf { len(it) }, 15.0)
++        // the one tapped goes first, so it is whole
++        assertTrue(AltLines.own(main, listOf(two, one))[0].sumOf { len(it) } > 1800.0)
++    }
++
++    @Test fun aLongTripIsQuick() {
++        val far = (0..20_000).map { p(it * 10.0, 40 * Math.sin(it / 20.0)) }
++        val t = System.nanoTime()
++        AltLines.own(far, listOf(far.map { LL(it.lat + 0.00002, it.lon) }, far.map { LL(it.lat + 0.01, it.lon) }))
++        val ms = (System.nanoTime() - t) / 1_000_000
++        println("200 km: $ms ms")
++        assertTrue("$ms ms", ms < 5000)
++    }
++}
+-- 
+2.56.1
+

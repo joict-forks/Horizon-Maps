@@ -31,3 +31,5 @@ patches:
     why: Home Assistant should be able to change settings for a single trip, without changing the saved ones and having to put them back afterwards.
   - file: 0012-start-a-trip-with-stops-from-a-link.patch
     why: Home Assistant voice has to start routes with stops, and upstream's links only take one destination.
+  - file: 0013-draw-other-routes-only-on-roads-of-their.patch
+    why: On a trip with stops the other routes were drawn over roads they share with yours, each on a slightly different line, which left loose ends all over a roundabout.
