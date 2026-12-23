@@ -1,4 +1,4 @@
-From ccc209804f90dd70da31a6ed8e4cde4999f996af Mon Sep 17 00:00:00 2001
+From 4aea43e7da989b339ea604900bfbec3353cb4de3 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Tue, 22 Dec 2026 21:06:49 +0100
 Subject: [PATCH] feat: plan routes for a motorcycle, and keep one trip off
@@ -65,10 +65,10 @@ index 3a6a9b69..c1dbb2c6 100644
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 16b462c3..370fc44e 100644
+index 1a1ead20..6419d776 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -3363,7 +3363,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3365,7 +3365,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // trip would otherwise start avoiding them near the end)
          if (to != null && (newTrip || mwFor?.let { Geo.dist(it, to) > 50.0 } != false)) { mwFor = to; mwTripM = from?.let { Geo.dist(it, to) } }
          val avoidMw = NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
@@ -79,10 +79,10 @@ index 16b462c3..370fc44e 100644
          // areas to keep out of: roads you asked to avoid on this trip, and clean air zones when that is switched on
          // (a zone you start or finish in cannot be avoided, so it is left out)
          val rects = ArrayList<Pair<LL, LL>>(sessionAvoid)
-@@ -5263,7 +5265,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
-     fun handsFree(t: SharedTarget): Boolean {
-         if (t.stop) { if (route != null || dest != null || busy) endRoute(); return true }
-         if (!t.startNow) return false
+@@ -5269,7 +5271,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val planning = routeJob?.isActive == true
+         if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
+         if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
 -        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
 +        fun go(p: Place) { if (driving()) endRoute(); RouteSync.noMotorwaysTo = if (t.noMotorways) p.pos else null; startRoute(p, startNow = true) }
          val q = t.query?.trim().orEmpty()
