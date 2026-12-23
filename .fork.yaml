@@ -13,3 +13,5 @@ patches:
     why: Upstream plans every route as a car or a lorry; the user rides a motorcycle and wants to say per trip to avoid motorways.
   - file: 0003-work-without-a-mapbox-token.patch
     why: The user has no Mapbox token and TomTom refuses its own map for their key, which left the map black and asked for a Mapbox key at every start.
+  - file: 0004-give-the-development-app-its-own-icon.patch
+    why: The development app sits beside the released one on the phone and the car screen, and with the same icon the user couldn't tell them apart. Debug builds only.
