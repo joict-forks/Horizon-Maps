@@ -1,0 +1,51 @@
+From d16bd7bc6e3817ce250abfcd0c1015a7aa69d21b Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 21:45:13 +0100
+Subject: [PATCH] feat: show the road picture of the lanes on the car screen
+
+At three quarters of the height it has on the phone, so the turn card leaves the map free.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../kotlin/com/headunit/launcher/ui/ImmersiveNav.kt  | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 1d936a42..9ba7e0cb 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -2058,7 +2058,7 @@ internal fun ImmTurnCard(
+         val laneOn = engine.prefs.b(PreferenceKeys.LANE_STRIP, true)
+         // (the road picture under the card, or the small strip: "hero" and "modern", earlier pictures, show as the road picture now, #575)
+         val bigLanes = engine.prefs.s(PreferenceKeys.LANE_STYLE, "hero") != "classic"
+-        val heroOn = !car && laneOn && bigLanes && (t.lanes?.lanes?.size ?: 0) >= 2 && t.dist < 900.0
++        val heroOn = laneOn && bigLanes && (t.lanes?.lanes?.size ?: 0) >= 2 && t.dist < 900.0
+         val hasBelow = ((!compact || car) && t.thenManeuver != null && !thenIcon) || ((!compact || car) && laneOn && t.lanes != null) ||
+             (!compact && !heroOn && !(car && t.lanes != null && laneOn) && t.laneAdvice != null) || footer != null
+         val topB = (if (compact) 9.dp else 16.dp) * padK
+@@ -2129,17 +2129,17 @@ internal fun ImmTurnCard(
+         val closeupHasLanes = !car && !engine.alertsUnderTurn && !engine.minimalHud && laneCloseupUp(engine)
+         if ((!compact || car) && !closeupHasLanes && engine.prefs.b(PreferenceKeys.LANE_STRIP, true)) t.lanes?.let { ls ->
+             // lane hero view: before a complex junction the lanes grow into a big picture with yours lit; simple ones keep the strip
+-            // (not in Android Auto: the big lane picture made the card grow to fill much of a car screen as soon as a junction came up)
+-            val hero = !car && bigLanes && ls.lanes.size >= 2 && t.dist < 900.0
++            // (lower in Android Auto, where at full height it made the card fill much of a car screen as soon as a junction came up)
++            val hero = bigLanes && ls.lanes.size >= 2 && t.dist < 900.0
+             // (a short, wide screen, like a phone held sideways: a lower lane picture, so the turn card no longer reaches down behind
+             // the trip card and hides the "Then" line, fahadfadi)
+             val shortScreen = androidx.compose.ui.platform.LocalConfiguration.current.let { it.screenHeightDp < 450 && it.screenWidthDp > it.screenHeightDp }
+             // (the Road picture follows Settings > Sizes > Turn card height, and sits lower on a short screen)
+-            val laneK = engine.prefs.i(PreferenceKeys.TURN_HEIGHT, 100).coerceIn(70, 130) / 100f
+-            if (hero) FixedSides { LaneRoad(ls, t.maneuver, if (car) null else t.laneAdvice, k = if (shortScreen) laneK * 0.75f else laneK) }
++            val laneK = engine.prefs.i(if (car) PreferenceKeys.CAR_TURN_HEIGHT else PreferenceKeys.TURN_HEIGHT, 100).coerceIn(70, 130) / 100f
++            if (hero) FixedSides { LaneRoad(ls, t.maneuver, if (car) null else t.laneAdvice, k = if (car || shortScreen) laneK * 0.75f else laneK) }
+             else Box(Modifier.fillMaxWidth().background(rowBg).padding(vertical = 4.dp), contentAlignment = Alignment.Center) { FixedSides { LaneRow(ls, t.maneuver, t.dist < 400.0) } }
+         }
+-        val heroShown = !car && !closeupHasLanes && engine.prefs.b(PreferenceKeys.LANE_STRIP, true) && bigLanes && (t.lanes?.lanes?.size ?: 0) >= 2 && t.dist < 900.0
++        val heroShown = !closeupHasLanes && engine.prefs.b(PreferenceKeys.LANE_STRIP, true) && bigLanes && (t.lanes?.lanes?.size ?: 0) >= 2 && t.dist < 900.0
+         if (!compact && !heroShown && !(car && t.lanes != null && engine.prefs.b(PreferenceKeys.LANE_STRIP, true))) t.laneAdvice?.let { Text(it, color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.fillMaxWidth().background(rowBg).padding(horizontal = 18.dp, vertical = 6.dp)) }
+         // (the "then" line stays on a small car screen too)
+         if ((!compact || car) && t.thenManeuver != null && !thenIcon) {
+-- 
+2.56.1
+

@@ -1,0 +1,81 @@
+From d87e248f0c82f40e45556bb7c137c7d07e8ecb93 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 21:45:13 +0100
+Subject: [PATCH] fix: only light the lanes of the turn on the card
+
+Lanes ending up to 200 m past the turn were taken as its own, so a right-turn lane of the next junction was lit for a left turn.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../kotlin/com/headunit/launcher/NavEngine.kt   |  7 +------
+ .../headunit/launcher/RouteGuidancePolicy.kt    | 11 +++++++++++
+ .../launcher/RouteGuidancePolicyTest.kt         | 17 +++++++++++++++++
+ 3 files changed, 29 insertions(+), 6 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 8c6a0a54..c6265206 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -8183,12 +8183,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             val fastRoad = seenFast || (laneFastFor == cur.off && laneFast)
+             laneFast = fastRoad; laneFastFor = cur.off
+             val realSec = if (d < (if (fastRoad) 1900 else 1000) && !arriving) r.lanes.filter {
+-                // a section has to run up to this junction: one ending well before it belongs to a junction on the way (an
+-                // earlier slip road), and lit its exit lane as if that were the turn to take
+-                progress < it.end + 5 && it.end > cur.off - 60 && it.end < cur.off + 200 &&
+-                    // nor one that belongs to the turn after this (two roundabouts close together: the second one's lanes were shown
+-                    // on the way into the first, Reddit)
+-                    (nxt == null || nxt.off - cur.off < 15.0 || it.end < nxt.off - 10.0 || abs(it.end - cur.off) < abs(it.end - nxt.off))
++                progress < it.end + 5 && RouteGuidancePolicy.lanesFor(it, cur.off, nxt?.off)
+             }.sortedWith(compareByDescending<LaneSec> { it.lanes.size }.thenBy { abs(it.end - cur.off) }).firstOrNull() else null
+             // for the feedback report: the lane list in use, as the route data gives it (so a junction with the wrong arrows can be
+             // traced to the data or the app)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteGuidancePolicy.kt b/app/src/main/kotlin/com/headunit/launcher/RouteGuidancePolicy.kt
+index b7d762e7..0c93ff92 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteGuidancePolicy.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteGuidancePolicy.kt
+@@ -11,4 +11,15 @@ object RouteGuidancePolicy {
+             }
+         }
+     }
++
++    /**
++     * Whether the lanes in [sec] are those for the turn at [turn] (metres along the route, with [next] the turn after it). They have
++     * to run up to this junction: lanes ending well before it belong to a junction on the way (an earlier slip road), and lit its
++     * exit lane as if that were the turn to take. Lanes that only start past it belong to a later junction: a right-turn lane was
++     * lit for a left turn. Nor may they belong to the turn after this (two roundabouts close together: the second one's lanes were
++     * shown on the way into the first, Reddit).
++     */
++    fun lanesFor(sec: LaneSec, turn: Double, next: Double?): Boolean =
++        sec.end > turn - 60 && sec.end < turn + 200 && sec.off < turn + 20 &&
++            (next == null || next - turn < 15.0 || sec.end < next - 10.0 || kotlin.math.abs(sec.end - turn) < kotlin.math.abs(sec.end - next))
+ }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/RouteGuidancePolicyTest.kt b/app/src/test/kotlin/com/headunit/launcher/RouteGuidancePolicyTest.kt
+index b276ff0e..d0bb7873 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/RouteGuidancePolicyTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/RouteGuidancePolicyTest.kt
+@@ -32,4 +32,21 @@ class RouteGuidancePolicyTest {
+             RouteGuidancePolicy.guidanceSteps(steps, isMyRoute = true).map { it.maneuver }
+         )
+     }
++
++    private fun lanes(from: Double, to: Double) = LaneSec(from, to, listOf(Lane(listOf("LEFT"), null), Lane(listOf("RIGHT"), "RIGHT")))
++
++    @Test fun lanesRunUpToTheirTurn() {
++        assertEquals(true, RouteGuidancePolicy.lanesFor(lanes(1391.0, 1412.0), 1415.0, 2142.0))
++        // (the road data can put them a little past the turn)
++        assertEquals(true, RouteGuidancePolicy.lanesFor(lanes(1420.0, 1440.0), 1415.0, 2142.0))
++        // an earlier junction on the way
++        assertEquals(false, RouteGuidancePolicy.lanesFor(lanes(1200.0, 1300.0), 1415.0, 2142.0))
++    }
++
++    @Test fun lanesOfAJunctionPastTheTurnAreNotForIt() {
++        // Europalaan, Utrecht: a left and a right turn at 568 and 570 m, and the lanes of a junction at 720 m
++        assertEquals(false, RouteGuidancePolicy.lanesFor(lanes(704.0, 720.0), 568.0, 570.0))
++        // two turns close together: the second one's lanes
++        assertEquals(false, RouteGuidancePolicy.lanesFor(lanes(2564.0, 2571.0), 2498.0, 2577.0))
++    }
+ }
+-- 
+2.56.1
+
