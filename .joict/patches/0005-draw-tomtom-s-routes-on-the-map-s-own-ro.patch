@@ -1,0 +1,569 @@
+From fb0add1581d54a19bfef68d724ab485a76982d57 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 12:26:23 +0100
+Subject: [PATCH] feat: draw TomTom's routes on the map's own roads
+
+Directions come from TomTom's older service, whose roads lie a metre or more beside those on the map, which showed most on roundabouts. The same route is asked for from its newer service, which draws the roads as the map does, and the line, turns, lanes and limits are moved onto it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../main/kotlin/com/headunit/launcher/Geo.kt  |  57 +++++--
+ .../kotlin/com/headunit/launcher/MapLine.kt   | 118 ++++++++++++++
+ .../com/headunit/launcher/RouteAlign.kt       | 144 ++++++++++++++++++
+ .../com/headunit/launcher/MapLineTest.kt      |  62 ++++++++
+ .../com/headunit/launcher/RouteAlignTest.kt   |  64 ++++++++
+ 5 files changed, 432 insertions(+), 13 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/MapLine.kt
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/RouteAlign.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/MapLineTest.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/RouteAlignTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index 28f12f39..390653cd 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -535,11 +535,12 @@ object TomTomRest {
+         var body: String? = null
+         var last: IOException? = null
+         departApplied = false
++        var guided = false
+         for ((idx, u) in attempts.withIndex()) {
+             try {
+                 body = if (avoidJson != null && u.startsWith(CLASSIC)) post(u, avoidJson, if (quick) 8000 else 15000, if (quick) 12000 else 25000)
+                 else get(u, if (quick) 8000 else 15000, if (quick) 12000 else 25000)
+-                departApplied = departAtMs > 0 && u.contains("departAt="); break
++                departApplied = departAtMs > 0 && u.contains("departAt="); guided = u.startsWith(CLASSIC); break
+             }
+             catch (e: IOException) {
+                 last = e
+@@ -560,7 +561,10 @@ object TomTomRest {
+             throw IOException(if (explained) m else if (!m.startsWith("HTTP")) "no signal" else if (m.startsWith("HTTP 429")) "too many requests, try again in a moment" else m.ifBlank { "Routing failed" })
+         }
+         val arr = JSONObject(body).optJSONArray("routes") ?: JSONArray()
+-        return (0 until arr.length()).map { parse(arr.getJSONObject(it)) }
++        val found = (0 until arr.length()).map { arr.getJSONObject(it) }
++        // the lines all at once, so the route waits for one answer rather than three
++        val lines = if (guided) MapLine.fetch(found.map { points(it) }, MapLine.budget(quick)) { pts, ms -> mapLine(key, pts, ms) } else found.map { null }
++        return found.mapIndexed { i, r -> parse(r, lines[i]) }
+     }
+ 
+     /** What to ask TomTom's search for each kind of place. */
+@@ -774,15 +778,42 @@ object TomTomRest {
+         if (o.has("longitude")) o.getDouble("longitude") else if (o.has("lon")) o.getDouble("lon") else o.getDouble("lng"),
+     )
+ 
+-    private fun parse(r: JSONObject): Route {
++    private fun points(r: JSONObject): List<LL> {
+         val pts = ArrayList<LL>()
+         val legs = r.optJSONArray("legs") ?: JSONArray()
+         for (i in 0 until legs.length()) {
+             val p = legs.getJSONObject(i).optJSONArray("points") ?: continue
+             for (n in 0 until p.length()) pts += ll(p.getJSONObject(n))
+         }
++        return pts
++    }
++
++    private fun lengths(pts: List<LL>): DoubleArray {
+         val cum = DoubleArray(pts.size)
+         for (i in 1 until pts.size) cum[i] = cum[i - 1] + Geo.dist(pts[i - 1], pts[i])
++        return cum
++    }
++
++    /** The line along [pts] as TomTom's newer map draws it, which the map's roads follow. See [MapLine]. */
++    private fun mapLine(key: String, pts: List<LL>, waitMs: Int): List<LL> {
++        val k = URLEncoder.encode(key, "UTF-8")
++        val a = pts.first(); val b = pts.last()
++        val arr = JSONArray()
++        for (p in pts) arr.put(JSONObject().put("latitude", p.lat).put("longitude", p.lon))
++        val body = post("$API/routing/calculateRoute/${a.lat},${a.lon}:${b.lat},${b.lon}/json?key=$k&apiVersion=2", JSONObject().put("supportingPoints", arr).toString(), waitMs, waitMs)
++        return JSONObject(body).optJSONArray("routes")?.optJSONObject(0)?.let { points(it) }.orEmpty()
++    }
++
++    /** [ref]: the line to move the route onto ([MapLine]). Everything measured along the route moves with it. */
++    private fun parse(r: JSONObject, ref: List<LL>? = null): Route {
++        val pts0 = points(r)
++        val moved = ref?.let { RouteAlign.align(pts0, it) }
++        val pts = moved?.points ?: pts0
++        val cum = lengths(pts)
++        val cum0 = if (moved != null) lengths(pts0) else cum
++        fun off(o: Double) = if (moved != null) RouteAlign.offset(o, cum0, cum, moved.index) else o
++        // (TomTom counts its sections by the points of its own line)
++        fun at(i: Int) = if (moved != null && pts0.isNotEmpty()) moved.index[i.coerceIn(0, pts0.size - 1)] else i
+         val insArr = r.optJSONObject("guidance")?.optJSONArray("instructions") ?: r.optJSONArray("instructions") ?: JSONArray()
+         // (where each step came from an exit instruction inside a roundabout rather than the roundabout's own: see below)
+         val fromExit = HashSet<Int>()
+@@ -805,7 +836,7 @@ object TomTomRest {
+                 man = if (ang > 135 || ang < -135) "ROUNDABOUT_BACK" else if (ang > 25) "ROUNDABOUT_RIGHT" else if (ang < -25) "ROUNDABOUT_LEFT" else "ROUNDABOUT_CROSS"
+             }
+             Step(
+-                if (i.has("routeOffsetInMeters")) i.getDouble("routeOffsetInMeters") else i.optDouble("offsetInMeters", 0.0),
++                off(if (i.has("routeOffsetInMeters")) i.getDouble("routeOffsetInMeters") else i.optDouble("offsetInMeters", 0.0)),
+                 man, street,
+                 i.optString("message").ifBlank { i.optString("instructionMessage") },
+                 rx, i.optString("exitNumber"), i.optString("signpostText"),
+@@ -830,8 +861,8 @@ object TomTomRest {
+             for (n in 0 until secs.length()) {
+                 val sec = secs.getJSONObject(n)
+                 if (!sec.optString("sectionType").equals("TRAFFIC", true)) continue
+-                val a = sec.optInt("startPointIndex", 0).coerceIn(0, sev.size)
+-                val b = sec.optInt("endPointIndex", a).coerceIn(0, sev.size)
++                val a = at(sec.optInt("startPointIndex", 0)).coerceIn(0, sev.size)
++                val b = (if (sec.has("endPointIndex")) at(sec.optInt("endPointIndex")) else a).coerceIn(0, sev.size)
+                 val mag = sec.optInt("magnitudeOfDelay", 0)
+                 val cat = sec.optString("simpleCategory")
+                 // judge each stretch by how much slower than free-flowing it really is, so roadworks and tiny slowdowns are not painted as jams
+@@ -856,8 +887,8 @@ object TomTomRest {
+             for (n in 0 until secs.length()) {
+                 val sec = secs.getJSONObject(n)
+                 if (!sec.optString("sectionType").equals("LANES", true)) continue
+-                val a = sec.optInt("startPointIndex", 0).coerceIn(0, max(0, pts.size - 1))
+-                val b = sec.optInt("endPointIndex", a).coerceIn(0, max(0, pts.size - 1))
++                val a = at(sec.optInt("startPointIndex", 0)).coerceIn(0, max(0, pts.size - 1))
++                val b = (if (sec.has("endPointIndex")) at(sec.optInt("endPointIndex")) else a).coerceIn(0, max(0, pts.size - 1))
+                 val la = sec.optJSONArray("lanes") ?: continue
+                 val lanes = (0 until la.length()).map { li ->
+                     val lo = la.getJSONObject(li)
+@@ -876,8 +907,8 @@ object TomTomRest {
+                 if (!t.equals("SPEEDLIMIT", true)) continue
+                 val kmh = sec.optDouble("maxSpeedLimitInKmh", sec.optDouble("speedLimitInKmh", -1.0))
+                 if (kmh.isNaN() || kmh <= 0.0 || kmh > 200.0 || pts.isEmpty()) continue
+-                val a = sec.optInt("startPointIndex", 0).coerceIn(0, pts.size - 1)
+-                val b = sec.optInt("endPointIndex", a).coerceIn(0, pts.size - 1)
++                val a = at(sec.optInt("startPointIndex", 0)).coerceIn(0, pts.size - 1)
++                val b = (if (sec.has("endPointIndex")) at(sec.optInt("endPointIndex")) else a).coerceIn(0, pts.size - 1)
+                 if (b > a) limits += LimitSec(cum[a], cum[b], kmh / 3.6)
+             }
+             limits.sortBy { it.off }
+@@ -889,14 +920,14 @@ object TomTomRest {
+             for (n in 0 until secs.length()) {
+                 val sec = secs.getJSONObject(n)
+                 if (!sec.optString("sectionType").equals("TUNNEL", true) || pts.isEmpty()) continue
+-                val a = sec.optInt("startPointIndex", 0).coerceIn(0, pts.size - 1)
+-                val b = sec.optInt("endPointIndex", a).coerceIn(0, pts.size - 1)
++                val a = at(sec.optInt("startPointIndex", 0)).coerceIn(0, pts.size - 1)
++                val b = (if (sec.has("endPointIndex")) at(sec.optInt("endPointIndex")) else a).coerceIn(0, pts.size - 1)
+                 if (b > a && cum[b] - cum[a] >= 60.0) tunnelSecs += cum[a] to cum[b]
+             }
+             tunnelSecs.sortBy { it.first }
+         } catch (e: Exception) { /* tunnels are optional */ }
+         val s = r.optJSONObject("summary")
+-        val len = s?.optDouble("lengthInMeters", 0.0)?.takeIf { it > 0 } ?: cum.lastOrNull() ?: 0.0
++        val len = if (moved != null) cum.last() else s?.optDouble("lengthInMeters", 0.0)?.takeIf { it > 0 } ?: cum.lastOrNull() ?: 0.0
+         return Route(pts, cum, steps, len, s?.optDouble("travelTimeInSeconds", 0.0) ?: 0.0, s?.optDouble("trafficDelayInSeconds", 0.0) ?: 0.0, laneSecs, sev).also { it.tunnels = tunnelSecs; it.delays = delays; it.limits = limits }
+     }
+ }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapLine.kt b/app/src/main/kotlin/com/headunit/launcher/MapLine.kt
+new file mode 100644
+index 00000000..93d5ae44
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/MapLine.kt
+@@ -0,0 +1,118 @@
++package com.headunit.launcher
++
++import java.io.IOException
++import java.util.PriorityQueue
++import java.util.TreeMap
++import kotlin.math.max
++import kotlin.math.min
++
++/**
++ * Fetches the line of a route as the map draws it, in pieces. TomTom sometimes never finishes one stretch of a long route, which would
++ * cost the whole route its line: a piece that fails is cut in four and asked again, so at most a short stretch keeps the old line.
++ * The pieces are counted from the end of the route, so they stay the same on the way and their answers can be kept: the app looks for
++ * a faster route every few minutes, and a key only gets so many requests a day.
++ */
++internal object MapLine {
++    private const val PIECE = 4096        // points asked for at once
++    private const val ROUNDS = 3          // times a piece that fails is cut in four
++    private const val WORKERS = 4
++    private const val KEEP = 40           // answers kept
++    private const val KEEP_BAD_MS = 15 * 60_000L
++
++    private class Piece(val line: Int, val from: Int, val to: Int, val round: Int, val busy: Int = 0)
++    private data class Key(val first: LL, val last: LL, val size: Int, val hash: Int)
++    /** An answer, or a null [line] for a piece that has to be cut. */
++    private class Kept(val line: List<LL>?, val at: Long)
++
++    private val kept = object : LinkedHashMap<Key, Kept>(16, 0.75f, true) {
++        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Key, Kept>) = size > KEEP
++    }
++    fun forget() = synchronized(kept) { kept.clear() }
++
++    private fun now() = System.nanoTime() / 1_000_000
++
++    /** Points [from] to [to] of a line that ends at [last], cut wherever a multiple of the round's size is left to the end. */
++    private fun cut(line: Int, from: Int, to: Int, last: Int, round: Int): List<Piece> {
++        val size = PIECE shr (2 * round)
++        val at = (from + 1 until to).filter { (last - it) % size == 0 }
++        return (listOf(from) + at + to).zipWithNext { a, b -> Piece(line, a, b, round) }
++    }
++
++    /** How long [fetch] may take: a new route can wait a little longer than one planned again on the way. */
++    fun budget(quick: Boolean) = if (quick) 3000L else 7000L
++
++    /**
++     * The new line for each of [lines], or null where nothing could be had within [budgetMs]. [ask] gets a piece and how long it may
++     * wait for the answer; [gapMs] is kept between requests, because a key only allows a few each second.
++     */
++    fun fetch(lines: List<List<LL>>, budgetMs: Long, gapMs: Long = 220, ask: (List<LL>, Int) -> List<LL>): List<List<LL>?> {
++        val end = now() + budgetMs
++        fun left() = end - now()
++        val lock = Object()
++        // the start of every route first: that's where the rider is
++        val todo = PriorityQueue<Piece>(compareBy({ it.from }, { it.line }))
++        for ((n, l) in lines.withIndex()) if (l.size > 1) todo += cut(n, 0, l.size - 1, l.size - 1, 0)
++        val got = lines.map { TreeMap<Int, Pair<Int, List<LL>>>() }       // by where a piece starts: where it ends, and its line
++        var open = todo.size; var nextAt = 0L; var over = false
++
++        fun next(): Piece? = synchronized(lock) {
++            while (!over && open > 0 && todo.isEmpty() && left() > 0) lock.wait(max(1L, left()))
++            if (over || open == 0 || left() <= 0) null else todo.poll()
++        }
++
++        fun work() {
++            while (true) {
++                val p = next() ?: return
++                val pts = lines[p.line].subList(p.from, p.to + 1)
++                val key = Key(pts.first(), pts.last(), pts.size, pts.hashCode())
++                val before = synchronized(kept) { kept[key] }?.takeIf { it.line != null || now() - it.at < KEEP_BAD_MS }
++                var answer = before?.line; var why: Exception? = null
++                if (before == null) {
++                    val wait = synchronized(lock) { val at = max(now(), nextAt); nextAt = at + gapMs; at - now() }
++                    if (wait > 0) Thread.sleep(wait)
++                    val time = min(left(), if (p.round == 0) 2000L else 1000L).toInt()
++                    if (time < 100 || synchronized(lock) { over }) return
++                    try { answer = ask(pts, time).takeIf { it.size > 1 } } catch (e: Exception) { why = e }
++                }
++                val m = why?.message.orEmpty()
++                val busy = m.startsWith("HTTP 429")
++                // no connection or a refused key: the other pieces won't do better
++                val hopeless = why is java.net.ConnectException || why is java.net.UnknownHostException || m.startsWith("HTTP 401") || m.startsWith("HTTP 403") ||
++                    m.startsWith("TomTom didn't accept") || m.startsWith("This TomTom key")
++                if (before == null && !busy && !hopeless && (answer != null || p.round < ROUNDS)) synchronized(kept) { kept[key] = Kept(answer, now()) }
++                synchronized(lock) {
++                    if (over) return
++                    open--
++                    when {
++                        answer != null -> got[p.line][p.from] = p.to to answer
++                        hopeless -> over = true
++                        busy -> if (p.busy < 3) { todo += Piece(p.line, p.from, p.to, p.round, p.busy + 1); open++; nextAt = max(nextAt, now() + 500) }
++                        p.round < ROUNDS -> cut(p.line, p.from, p.to, lines[p.line].size - 1, p.round + 1).let { todo += it; open += it.size }
++                    }
++                    lock.notifyAll()
++                }
++            }
++        }
++
++        val workers = if (open == 0) emptyList() else List(WORKERS) { kotlin.concurrent.thread(isDaemon = true) { work() } }
++        for (w in workers) w.join(max(1L, left() + 50))
++        return synchronized(lock) {
++            over = true
++            lock.notifyAll()
++            lines.mapIndexed { n, l -> if (got[n].isEmpty()) null else join(l, got[n]) }
++        }
++    }
++
++    /** The pieces after each other, with the old line where there is none. */
++    private fun join(old: List<LL>, got: TreeMap<Int, Pair<Int, List<LL>>>): List<LL> {
++        val out = ArrayList<LL>()
++        var at = -1
++        for ((from, piece) in got) {
++            if (from > at + 1) out += old.subList(at + 1, from)
++            out += piece.second
++            at = piece.first
++        }
++        if (at < old.size - 1) out += old.subList(at + 1, old.size)
++        return out
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteAlign.kt b/app/src/main/kotlin/com/headunit/launcher/RouteAlign.kt
+new file mode 100644
+index 00000000..6f09dbf9
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteAlign.kt
+@@ -0,0 +1,144 @@
++package com.headunit.launcher
++
++import kotlin.math.abs
++import kotlin.math.cos
++import kotlin.math.floor
++import kotlin.math.hypot
++import kotlin.math.max
++import kotlin.math.min
++
++/**
++ * Draws a route with its line from another map. TomTom's directions come from its older service, whose roads lie metres beside those
++ * on the map and whose roundabouts have another size and shape; its newer one draws the roads as the map does but gives no directions.
++ * So the newer line is drawn as it is, and the older one only tells where along it each direction belongs.
++ */
++internal object RouteAlign {
++    /** [points]: the other map's line, with the places of the old line's points added. [index]: where each point of the old line is in it. */
++    class Aligned(val points: List<LL>, val index: IntArray)
++
++    private const val NEAR = 35.0         // further from the other line than this is another road
++    private const val CELL = 50.0
++    private const val KEEP = 24           // ways to match the lines that are followed at the same time
++    private const val SKIP = 12.0         // what it costs to leave a point without a place of its own
++
++    /** A place on the other line for point [i]: [s] metres along it, on its piece [seg]. */
++    private class Spot(val i: Int, val seg: Int, val s: Double, val prev: Spot?)
++    private class Way(val cost: Double, val last: Spot)
++
++    /**
++     * Null when the two lines hardly follow the same roads. The places are chosen for the route as a whole (near, the same direction,
++     * and as far apart on both lines), so a road that is driven twice or a roundabout of another size doesn't lead it astray.
++     */
++    fun align(line: List<LL>, ref: List<LL>): Aligned? {
++        if (line.size < 2 || ref.size < 2) return null
++        val ky = 110574.0
++        val kx = cos(Math.toRadians(line[0].lat)) * 111320.0
++        val n = line.size; val m = ref.size
++        val x = DoubleArray(n) { line[it].lon * kx }; val y = DoubleArray(n) { line[it].lat * ky }
++        val rx = DoubleArray(m) { ref[it].lon * kx }; val ry = DoubleArray(m) { ref[it].lat * ky }
++        val cx = DoubleArray(n); for (i in 1 until n) cx[i] = cx[i - 1] + hypot(x[i] - x[i - 1], y[i] - y[i - 1])
++        val cr = DoubleArray(m); for (j in 1 until m) cr[j] = cr[j - 1] + hypot(rx[j] - rx[j - 1], ry[j] - ry[j - 1])
++        fun cell(a: Double, b: Double) = (floor(a / CELL).toLong() shl 32) xor (floor(b / CELL).toLong() and 0xffffffffL)
++        val grid = HashMap<Long, ArrayList<Int>>()
++        for (j in 0 until m - 1) {
++            val l = cr[j + 1] - cr[j]
++            if (l < 0.05) continue
++            for (k in 0..(l / (CELL / 2)).toInt() + 1) {
++                val f = min(1.0, k * (CELL / 2) / l)
++                val at = grid.getOrPut(cell(rx[j] + (rx[j + 1] - rx[j]) * f, ry[j] + (ry[j + 1] - ry[j]) * f)) { ArrayList() }
++                if (at.lastOrNull() != j) at += j
++            }
++        }
++
++        var ways = ArrayList<Way>()
++        for (i in 0 until n) {
++            val next = ArrayList<Way>()
++            val near = java.util.TreeSet<Int>()
++            for (u in -1..1) for (v in -1..1) grid[cell(x[i] + u * CELL, y[i] + v * CELL)]?.let { near += it }
++            for (j in near) {
++                val l = cr[j + 1] - cr[j]
++                val dx = (rx[j + 1] - rx[j]) / l; val dy = (ry[j + 1] - ry[j]) / l
++                val f = ((x[i] - rx[j]) * dx + (y[i] - ry[j]) * dy).coerceIn(0.0, l)
++                val d = hypot(x[i] - rx[j] - dx * f, y[i] - ry[j] - dy * f)
++                if (d > NEAR) continue
++                val same = max(along(x, y, i - 1, i, dx, dy), along(x, y, i, i + 1, dx, dy))
++                if (same < 0.2) continue            // another way, such as the opposite carriageway
++                val s = cr[j] + f
++                var best = if (i < 3 || ways.isEmpty()) SKIP * i else Double.MAX_VALUE; var prev: Spot? = null
++                for (w in ways) {
++                    if (s < w.last.s) continue
++                    val c = w.cost + min(abs((s - w.last.s) - (cx[i] - cx[w.last.i])) / 5.0, 60.0)
++                    if (c < best) { best = c; prev = w.last }
++                }
++                if (best < Double.MAX_VALUE) next += Way(best + d * d / 64.0 + (1.0 - same) * 6.0, Spot(i, j, s, prev))
++            }
++            for (w in ways) next += Way(w.cost + SKIP, w.last)
++            next.sortBy { it.cost }
++            ways = if (next.size > KEEP) ArrayList(next.subList(0, KEEP)) else next
++        }
++        val spots = generateSequence(ways.firstOrNull()?.last) { it.prev }.toList().asReversed()
++        if (spots.size < 2 || spots.size < n / 2) return null
++
++        val ox = ArrayList<Double>(n + m); val oy = ArrayList<Double>(n + m); val index = IntArray(n)
++        fun put(a: Double, b: Double): Int {
++            if (ox.isEmpty() || hypot(a - ox.last(), b - oy.last()) > 0.3) { ox += a; oy += b }
++            return ox.size - 1
++        }
++        fun px(j: Int, s: Double) = rx[j] + (rx[j + 1] - rx[j]) * (s - cr[j]) / (cr[j + 1] - cr[j])
++        fun py(j: Int, s: Double) = ry[j] + (ry[j + 1] - ry[j]) * (s - cr[j]) / (cr[j + 1] - cr[j])
++        // before the first place and after the last, the old line moves along with it
++        val a0 = spots.first(); val z = spots.last()
++        for (i in 0 until a0.i) index[i] = put(x[i] + px(a0.seg, a0.s) - x[a0.i], y[i] + py(a0.seg, a0.s) - y[a0.i])
++        index[a0.i] = put(px(a0.seg, a0.s), py(a0.seg, a0.s))
++        for ((a, b) in spots.zipWithNext()) {
++            val old = cx[b.i] - cx[a.i]; val way = b.s - a.s
++            val between = ArrayList<Spot>()
++            var ok = way in old * 0.6 - 30.0..old * 1.4 + 30.0
++            var j = a.seg
++            for (k in a.i + 1 until b.i) {
++                if (!ok) break
++                val s = a.s + if (old > 0.0) way * (cx[k] - cx[a.i]) / old else 0.0
++                while (j < b.seg && (cr[j + 1] < s || cr[j + 1] <= cr[j])) j++
++                between += Spot(k, j, s, null)
++                ok = hypot(px(j, s) - x[k], py(j, s) - y[k]) < NEAR * 1.5
++            }
++            if (ok) {
++                j = a.seg
++                for (p in between + b) {
++                    while (j < p.seg) { j++; put(rx[j], ry[j]) }
++                    index[p.i] = put(px(p.seg, p.s), py(p.seg, p.s))
++                }
++            } else {
++                // the other line takes a different road here: the old one stays, joined to it on both sides
++                val ax = px(a.seg, a.s) - x[a.i]; val ay = py(a.seg, a.s) - y[a.i]
++                val bx = px(b.seg, b.s) - x[b.i]; val by = py(b.seg, b.s) - y[b.i]
++                for (k in a.i + 1..b.i) {
++                    val t = if (old > 0.0) (cx[k] - cx[a.i]) / old else 1.0
++                    index[k] = put(x[k] + ax * (1 - t) + bx * t, y[k] + ay * (1 - t) + by * t)
++                }
++            }
++        }
++        for (i in z.i + 1 until n) index[i] = put(x[i] + px(z.seg, z.s) - x[z.i], y[i] + py(z.seg, z.s) - y[z.i])
++        if (ox.size < 2) return null
++        return Aligned(ox.indices.map { LL(oy[it] / ky, ox[it] / kx) }, index)
++    }
++
++    /** How much the old line from point [a] to [b] goes the way ([ux], [uy]) points: 1 the same way, -1 the opposite. */
++    private fun along(x: DoubleArray, y: DoubleArray, a: Int, b: Int, ux: Double, uy: Double): Double {
++        if (a < 0 || b >= x.size) return -1.0
++        val dx = x[b] - x[a]; val dy = y[b] - y[a]; val l = hypot(dx, dy)
++        return if (l > 0.05) (dx * ux + dy * uy) / l else -1.0
++    }
++
++    /** A distance along the old line ([cum]) as the distance along the new one ([newCum]), by the points on either side of it. */
++    fun offset(off: Double, cum: DoubleArray, newCum: DoubleArray, index: IntArray): Double {
++        if (cum.size < 2) return off
++        var b = cum.binarySearch(off).let { if (it >= 0) it else -it - 1 }
++        b = b.coerceIn(1, cum.size - 1)
++        val a = b - 1
++        val span = cum[b] - cum[a]
++        val t = if (span > 0.0) (off - cum[a]) / span else 0.0
++        val na = newCum[index[a]]; val nb = newCum[index[b]]
++        return na + (nb - na) * t.coerceIn(0.0, 1.0)
++    }
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/MapLineTest.kt b/app/src/test/kotlin/com/headunit/launcher/MapLineTest.kt
+new file mode 100644
+index 00000000..65645dd8
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/MapLineTest.kt
+@@ -0,0 +1,62 @@
++package com.headunit.launcher
++
++import java.io.IOException
++import java.util.concurrent.atomic.AtomicInteger
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class MapLineTest {
++    @org.junit.Before fun fresh() = MapLine.forget()
++
++    private val old = (0..10000).map { LL(52.0 + it * 1e-4, 5.0) }
++    /** The map's own line lies a little to the side. */
++    private fun moved(l: List<LL>) = l.map { LL(it.lat, 5.0001) }
++
++    @Test fun aLongRouteComesInPieces() {
++        val asked = AtomicInteger()
++        val out = MapLine.fetch(listOf(old, old.subList(0, 50)), 5000, 1) { p, _ -> asked.incrementAndGet(); moved(p) }
++        assertEquals(4, asked.get())        // 3 and 1
++        assertTrue(out[0]!!.all { it.lon == 5.0001 })
++        assertEquals(old.map { it.lat }, out[0]!!.map { it.lat }.distinct())
++        assertEquals(50, out[1]!!.size)
++    }
++
++    @Test fun oneBadSpotCostsOnlyItsOwnStretch() {
++        val out = MapLine.fetch(listOf(old), 5000, 1) { p, _ -> if (old[9000] in p) throw IOException("Socket closed") else moved(p) }[0]!!
++        assertEquals(old.map { it.lat }, out.map { it.lat }.distinct())
++        val kept = out.filter { it.lon == 5.0 }
++        assertTrue("${kept.size}", kept.size in 1..100 && old[9000] in kept)
++    }
++
++    @Test fun tooManyRequestsIsAskedAgain() {
++        val asked = AtomicInteger()
++        val out = MapLine.fetch(listOf(old.subList(0, 100)), 5000, 1) { p, _ -> if (asked.getAndIncrement() == 0) throw IOException("HTTP 429") else moved(p) }
++        assertEquals(2, asked.get())
++        assertEquals(100, out[0]!!.size)
++    }
++
++    @Test fun aSlowAnswerDoesNotHoldUpTheRoute() {
++        val t = System.nanoTime()
++        val out = MapLine.fetch(listOf(old), 400, 1) { p, _ -> if (p.first() == old[0]) moved(p) else { Thread.sleep(3000); moved(p) } }[0]!!
++        assertTrue((System.nanoTime() - t) / 1_000_000 < 1500)
++        assertTrue(out[10].lon == 5.0001 && out.last() == old.last())
++    }
++
++    @Test fun withoutAConnectionItStopsAtOnce() {
++        val asked = AtomicInteger()
++        assertNull(MapLine.fetch(listOf(old), 5000, 50) { _, _ -> asked.incrementAndGet(); throw java.net.ConnectException("no") }[0])
++        assertTrue(asked.get() <= 2)
++    }
++
++    @Test fun laterOnTheWayOnlyTheStartIsAskedAgain() {
++        val asked = AtomicInteger()
++        val ask = { p: List<LL>, _: Int -> asked.incrementAndGet(); if (old[9000] in p) throw IOException("Socket closed"); moved(p) }
++        MapLine.fetch(listOf(old), 5000, 1, ask)
++        val first = asked.getAndSet(0)
++        val out = MapLine.fetch(listOf(old.drop(300)), 5000, 1, ask)[0]!!
++        assertTrue("$first, then ${asked.get()}", asked.get() <= 2)        // the piece you are in, and the short one that failed
++        assertEquals(old.drop(300).map { it.lat }, out.map { it.lat }.distinct())
++    }
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/RouteAlignTest.kt b/app/src/test/kotlin/com/headunit/launcher/RouteAlignTest.kt
+new file mode 100644
+index 00000000..b496483f
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/RouteAlignTest.kt
+@@ -0,0 +1,64 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class RouteAlignTest {
++    private val lat0 = 52.1
++    private val kx = Math.cos(Math.toRadians(lat0)) * 111320.0
++    private fun p(x: Double, y: Double) = LL(lat0 + y / 110574.0, 5.08 + x / kx)
++    private fun cum(l: List<LL>) = DoubleArray(l.size).also { for (i in 1 until l.size) it[i] = it[i - 1] + Geo.dist(l[i - 1], l[i]) }
++
++    /** Up a road, round a roundabout and back down the other carriageway, 12 m to the left. */
++    private fun loop(dx: Double, dy: Double, step: Int): List<LL> {
++        val up = (0..200 step 20).map { p(6 + dx, it + dy) }
++        val ring = (step until 180 step step).map { val a = Math.toRadians(it.toDouble()); p(6 * Math.cos(a) * 3 + dx, 215 + 18 * Math.sin(a) + dy) }
++        return up + ring + (200 downTo 0 step 20).map { p(-6 + dx, it + dy) }
++    }
++
++    @Test fun movesOntoTheMapsRoads() {
++        val ref = loop(0.0, 0.0, 10)
++        val out = RouteAlign.align(loop(-3.0, -1.0, 30), ref)!!
++        for (q in out.points) assertTrue("${MapRouteGeometry.projectOn(ref, q)}", Geo.dist(MapRouteGeometry.projectOn(ref, q)!!.second, q) < 0.3)
++        // the finer corners of the roundabout came along, and it is still driven the same way
++        assertTrue(out.points.size > loop(0.0, 0.0, 30).size + 5)
++        assertTrue(out.index.toList().zipWithNext().all { (a, b) -> b >= a })
++        assertEquals(cum(ref).last(), cum(out.points).last(), 5.0)
++    }
++
++    @Test fun turnsKeepTheirPlace() {
++        val old = loop(-3.0, -1.0, 30)
++        val out = RouteAlign.align(old, loop(0.0, 0.0, 10))!!
++        val c = cum(out.points)
++        assertEquals(c[out.index[10]], RouteAlign.offset(cum(old)[10], cum(old), c, out.index), 0.01)
++        assertEquals(c.last(), RouteAlign.offset(cum(old).last(), cum(old), c, out.index), 0.01)
++    }
++
++    @Test fun anotherRoadIsLeftAlone() {
++        assertNull(RouteAlign.align(loop(0.0, 0.0, 30), loop(60.0, 0.0, 10)))
++    }
++
++    /** Up to a roundabout, half round it and back over the same road, then the other half: the old service's circle is much smaller and lies beside it. */
++    @Test fun roundaboutOfAnotherSize() {
++        fun ring(r: Double, x: Double, y: Double, from: Int, to: Int, step: Int) = (from..to step step).map { val a = Math.toRadians(it.toDouble()); p(x + r * Math.cos(a), y + r * Math.sin(a)) }
++        fun route(r: Double, x: Double, y: Double, step: Int) = listOf(p(x + 4, -300.0), p(x + 4, -100.0)) + ring(r, x, y, -80, 80, step) +
++            listOf(p(x + 4, 200.0), p(x - 4, 200.0)) + ring(r, x, y, 100, 260, step) + listOf(p(x - 4, -100.0), p(x - 4, -300.0))
++        val ref = route(20.0, 0.0, 0.0, 16)
++        val old = route(11.0, -3.0, 5.0, 10)
++        val out = RouteAlign.align(old, ref)!!
++        for (q in out.points) assertTrue(Geo.dist(MapRouteGeometry.projectOn(ref, q)!!.second, q) < 0.3)
++        for (q in ref.subList(1, ref.size - 1)) assertTrue(out.points.any { Geo.dist(it, q) < 0.5 })
++        assertEquals(cum(ref).last(), cum(out.points).last(), 5.0)
++    }
++
++    /** Where the other map's line takes a detour, the route itself stays. */
++    @Test fun aDetourIsNotFollowed() {
++        val old = (0..2000 step 50).map { p(2.0, it.toDouble()) }
++        val ref = (0..900 step 100).map { p(0.0, it.toDouble()) } + listOf(p(600.0, 900.0), p(600.0, 1300.0)) + (1300..2000 step 100).map { p(0.0, it.toDouble()) }
++        val out = RouteAlign.align(old, ref)!!
++        assertEquals(cum(old).last(), cum(out.points).last(), 10.0)
++        assertTrue(out.points.all { Geo.dist(MapRouteGeometry.projectOn(old, it)!!.second, it) < 3.0 })
++    }
++}
+-- 
+2.56.1
+

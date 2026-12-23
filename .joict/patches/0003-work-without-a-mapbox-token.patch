@@ -1,0 +1,57 @@
+From f495e5a10ddc827eb7df3a352b4ffc74870945f2 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 11:35:57 +0100
+Subject: [PATCH] feat: work without a Mapbox token
+
+No prompt for a Mapbox key at every start when none was entered, and the
+OpenStreetMap map when TomTom turns the key down for its own map, where
+the app fell back to Mapbox's and showed a blank map.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ app/src/main/kotlin/com/headunit/launcher/NavEngine.kt | 6 ++++--
+ app/src/main/kotlin/com/headunit/launcher/ui/App.kt    | 6 +++---
+ 2 files changed, 7 insertions(+), 5 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index d3dee61f..119e89d0 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -1587,11 +1587,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         OfflineServer.stop()
+         // (a Mapbox token that Mapbox turned down counts as none: OpenStreetMap's map shows instead of a blank one)
+         val src0 = prefs.mapSource()
+-        val src = if (src0 == "mapbox" && !hasMapToken && !Plus.offered) "osm" else src0
++        // (the same for a TomTom key that isn't allowed TomTom's map: without a Mapbox token there is no Mapbox map to fall back on)
++        val ttMap = hasKey && refusedKey != apiKey && ttMapRefusedKey != apiKey
++        val src = if ((src0 == "mapbox" || src0 == "tomtom" && !ttMap) && !hasMapToken && !Plus.offered) "osm" else src0
+         when {
+             (map.isSatellite && hasMapToken) || src == "mapbox" -> map.setStyleUrl(map.baseStyle())
+             src == "tomtom" -> {
+-                if (hasKey && refusedKey != apiKey && ttMapRefusedKey != apiKey) {
++                if (ttMap) {
+                     // TomTom's map in the Horizon colours, as in Horizon Nav
+                     map.recolourBase = true
+                     // at dusk and dawn the screen goes dark with Mapbox's evening light, which TomTom's map doesn't have: its night
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/App.kt b/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
+index 38278653..e5241d69 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
+@@ -477,11 +477,11 @@ fun App(prefs: Prefs, engine: NavEngine, map: MapBinding) { SafeArea(prefs) { Te
+                     if (back.value > 0.01f) Box(Modifier.fillMaxSize().bleedCutout(prefs.b(PreferenceKeys.FULLSCREEN, true)).graphicsLayer { alpha = back.value }.background(c.bg))
+                 }
+                 // once, after updating from the old map: what the Mapbox key adds, and where to paste it
+-                // ...and any time the map can't show for want of a working key (missing, half pasted, or turned down by Mapbox): the blank
+-                // map with only stars on it looked broken, and the short message about it was easy to miss. "Later" puts it off until the
++                // ...and any time the key you entered doesn't work (half pasted, or turned down by Mapbox): the short message about it was
++                // easy to miss. With none entered the map is OpenStreetMap's, so there is nothing to ask. "Later" puts it off until the
+                 // app is next opened. (Not while the downloaded map is showing: that one needs no key.)
+                 var mbLater by remember { mutableStateOf(false) }
+-                val noMapKey = !engine.hasMapbox && !mbLater && !engine.useOfflineMap() && !(carOn && !phoneMap)
++                val noMapKey = prefs.s(PreferenceKeys.MAPBOX_TOKEN, "").isNotBlank() && !engine.hasMapbox && !mbLater && !engine.useOfflineMap() && !(carOn && !phoneMap)
+                 if (setupDone && !settings && !PipUi.on && (prefs.b(PreferenceKeys.MAPBOX_PROMPT, false) || noMapKey))
+                     MapboxKeyDialog(prefs, refused = engine.mbKeyRefused, why = engine.mbRefusedWhy) { prefs.put(PreferenceKeys.MAPBOX_PROMPT, false); mbLater = true }
+                 // short messages (saved, sent, no signal...) show over everything
+-- 
+2.56.1
+

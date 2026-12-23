@@ -1,0 +1,165 @@
+From b36e301ea992fe8fbf5d6f69639c2a674c573147 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 15:11:12 +0100
+Subject: [PATCH] fix: only avoid a closed road that the route really follows
+
+A closed side road that ends on the route counted as a closure of the route itself, because TomTom draws its bend at the junction with many points. The app then said the road was closed, planned again and kept off the junction.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/ClosureMatch.kt     | 47 +++++++++++++++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 27 ++++-------
+ .../com/headunit/launcher/ClosureMatchTest.kt | 39 +++++++++++++++
+ 3 files changed, 95 insertions(+), 18 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/ClosureMatch.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/ClosureMatchTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ClosureMatch.kt b/app/src/main/kotlin/com/headunit/launcher/ClosureMatch.kt
+new file mode 100644
+index 00000000..d135d703
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/ClosureMatch.kt
+@@ -0,0 +1,47 @@
++package com.headunit.launcher
++
++import kotlin.math.cos
++import kotlin.math.hypot
++import kotlin.math.max
++import kotlin.math.min
++
++/**
++ * Whether a route really drives along a closed road. A closed side road ends on the route at its junction, and TomTom draws its
++ * bend there with many points, so counting the points close to the route took it for a closure of the route itself.
++ */
++internal object ClosureMatch {
++    private const val MAX_SIDE = 20.0      // metres beside the route: further is another road
++    private const val STEP = 5.0
++    private const val SAME_WAY = 0.77      // cosine of 40°: a road that turns off or crosses goes another way
++    private const val ENOUGH = 150.0       // a route may leave a long closure part of the way
++
++    fun runsAlong(route: List<LL>, closure: List<LL>): Boolean {
++        if (route.isEmpty() || closure.isEmpty()) return false
++        val ky = 110574.0
++        val kx = cos(Math.toRadians(closure[0].lat)) * 111320.0
++        val rx = DoubleArray(route.size) { route[it].lon * kx }; val ry = DoubleArray(route.size) { route[it].lat * ky }
++        // (a closure given as one spot has no direction)
++        fun onRoute(x: Double, y: Double, ux: Double, uy: Double, side: Double): Boolean {
++            for (i in 0 until route.size - 1) {
++                val dx = rx[i + 1] - rx[i]; val dy = ry[i + 1] - ry[i]
++                val l = hypot(dx, dy)
++                if (l < 0.05 || (ux != 0.0 || uy != 0.0) && (dx * ux + dy * uy) / l < SAME_WAY) continue
++                val f = (((x - rx[i]) * dx + (y - ry[i]) * dy) / (l * l)).coerceIn(0.0, 1.0)
++                if (hypot(x - rx[i] - dx * f, y - ry[i] - dy * f) < side) return true
++            }
++            return false
++        }
++        if (closure.size == 1) return onRoute(closure[0].lon * kx, closure[0].lat * ky, 0.0, 0.0, 25.0)
++        var len = 0.0; var along = 0.0
++        for (i in 0 until closure.size - 1) {
++            val ax = closure[i].lon * kx; val ay = closure[i].lat * ky
++            val dx = closure[i + 1].lon * kx - ax; val dy = closure[i + 1].lat * ky - ay
++            val l = hypot(dx, dy)
++            if (l < 0.05) continue
++            len += l
++            val n = max(1, (l / STEP).toInt())
++            for (k in 0 until n) { val f = (k + 0.5) / n; if (onRoute(ax + dx * f, ay + dy * f, dx / l, dy / l, MAX_SIDE)) along += l / n }
++        }
++        return len > 0.0 && along >= min(ENOUGH, len * 0.6)
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index ebf8a3ad..fec926b9 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -7170,25 +7170,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val out = ArrayList<List<LL>>()
+         val seen = HashSet<String>()
+         for ((id, pts) in closuresAvoided) if (pts.isNotEmpty() && seen.add(id)) out += pts
+-        for ((inc, _, _) in incMatches) if (inc.cat.equals("roadclosed", true) && inc.pts.isNotEmpty() && seen.add(inc.id)) out += inc.pts
++        // (a closed side road that only meets the route is left out: keeping off it would close the junction on the route as well)
++        val r = route ?: return out.take(20)
++        for ((inc, off, _) in incMatches) if (inc.cat.equals("roadclosed", true) && inc.pts.isNotEmpty() && inc.id !in seen && closedOn(r, inc, off) && seen.add(inc.id)) out += inc.pts
+         return out.take(20)
+     }
+ 
+-    /** How far [q] is from the route [r] near [atOff] metres along it (the nearest stretch within 600 m either side). */
+-    private fun distToRoute(r: Route, q: LL, atOff: Double): Double {
+-        var best = Double.MAX_VALUE
+-        val k = 111_320.0 * kotlin.math.cos(Math.toRadians(q.lat))
+-        for (i in 0 until r.pts.size - 1) {
+-            if (r.cum[i + 1] < atOff - 600 || r.cum[i] > atOff + 600) continue
+-            val ax = (r.pts[i].lon - q.lon) * k; val ay = (r.pts[i].lat - q.lat) * 110_540.0
+-            val bx = (r.pts[i + 1].lon - q.lon) * k; val by = (r.pts[i + 1].lat - q.lat) * 110_540.0
+-            val dx = bx - ax; val dy = by - ay
+-            val l2 = dx * dx + dy * dy
+-            val t = if (l2 > 0) (-(ax * dx + ay * dy) / l2).coerceIn(0.0, 1.0) else 0.0
+-            val cx = ax + dx * t; val cy = ay + dy * t
+-            best = min(best, kotlin.math.sqrt(cx * cx + cy * cy))
+-        }
+-        return best
++    /** Whether [r] drives along the closed road [inc], found [atOff] metres along it (looked at 600 m either side). */
++    private fun closedOn(r: Route, inc: Incident, atOff: Double): Boolean {
++        val a = r.cum.indexOfLast { it <= atOff - 600.0 }.coerceAtLeast(0)
++        val b = r.cum.indexOfFirst { it >= atOff + 600.0 }.let { if (it < 0) r.pts.lastIndex else it }
++        return ClosureMatch.runsAlong(r.pts.subList(a, b + 1), inc.pts)
+     }
+ 
+     /**
+@@ -7201,8 +7193,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         for ((inc, off, _) in found) {
+             if (!inc.cat.equals("roadclosed", true) || inc.id in closuresAvoided) continue
+             if (off < progress + 30 || off > progress + 30_000) continue
+-            val near = inc.pts.count { distToRoute(r, it, off) < 25.0 }
+-            if (near < min(2, inc.pts.size)) continue
++            if (!closedOn(r, inc, off)) continue
+             closuresAvoided[inc.id] = inc.pts
+             if (hit == null) hit = inc
+         }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ClosureMatchTest.kt b/app/src/test/kotlin/com/headunit/launcher/ClosureMatchTest.kt
+new file mode 100644
+index 00000000..53c198e6
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/ClosureMatchTest.kt
+@@ -0,0 +1,39 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class ClosureMatchTest {
++    private val lat0 = 52.1
++    private val kx = Math.cos(Math.toRadians(lat0)) * 111320.0
++    private fun p(x: Double, y: Double) = LL(lat0 + y / 110574.0, 5.08 + x / kx)
++
++    /** North for 500 m, then east. */
++    private val route = listOf(p(0.0, 0.0), p(0.0, 250.0), p(0.0, 500.0), p(400.0, 500.0))
++
++    @Test fun sideRoadThatEndsOnTheRouteWithManyPoints() {
++        // as TomTom gives them: 89 m long, the last 30 m a finely drawn bend onto the route
++        val side = listOf(82.0, 76.0, 72.0, 51.0, 34.0, 30.0, 28.0, 27.0, 26.0, 22.0, 16.0, 13.0, 11.0, 9.0, 7.0, 2.0)
++        assertFalse(ClosureMatch.runsAlong(route, side.map { p(it, 250.0 - it * 0.6) }))
++        assertFalse(ClosureMatch.runsAlong(route, side.reversed().map { p(it, 250.0 + it * 0.6) }))
++    }
++
++    @Test fun roadThatCrossesTheRoute() = assertFalse(ClosureMatch.runsAlong(route, listOf(p(-15.0, 200.0), p(15.0, 200.0))))
++
++    @Test fun closedStretchOfTheRoute() {
++        assertTrue(ClosureMatch.runsAlong(route, listOf(p(4.0, 100.0), p(4.0, 180.0))))
++        // round the corner, and with only two points far apart
++        assertTrue(ClosureMatch.runsAlong(route, listOf(p(3.0, 400.0), p(3.0, 497.0), p(100.0, 497.0))))
++        assertTrue(ClosureMatch.runsAlong(route, listOf(p(0.0, -400.0), p(0.0, 480.0))))
++    }
++
++    @Test fun longClosureTheRouteLeavesHalfway() = assertTrue(ClosureMatch.runsAlong(route, listOf(p(0.0, 300.0), p(0.0, 2000.0))))
++
++    @Test fun onlyTheOtherDirectionIsClosed() = assertFalse(ClosureMatch.runsAlong(route, listOf(p(-6.0, 400.0), p(-6.0, 100.0))))
++
++    @Test fun closureGivenAsOneSpot() {
++        assertTrue(ClosureMatch.runsAlong(route, listOf(p(10.0, 200.0))))
++        assertFalse(ClosureMatch.runsAlong(route, listOf(p(40.0, 200.0))))
++    }
++}
+-- 
+2.56.1
+

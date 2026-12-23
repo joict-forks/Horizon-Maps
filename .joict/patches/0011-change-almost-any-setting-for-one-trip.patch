@@ -1,0 +1,1002 @@
+From c092ff7b85c5bd1fb34ff07d7c18cf1903069a4c Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 15:27:13 +0100
+Subject: [PATCH] feat: change almost any setting for one trip
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/ExternalLinks.kt    |  15 +-
+ .../kotlin/com/headunit/launcher/NavEngine.kt |  97 +++--
+ .../kotlin/com/headunit/launcher/Prefs.kt     |  20 +-
+ .../kotlin/com/headunit/launcher/RouteSync.kt |  26 +-
+ .../kotlin/com/headunit/launcher/TripAvoid.kt |  25 --
+ .../com/headunit/launcher/TripSettings.kt     | 338 ++++++++++++++++++
+ .../com/headunit/launcher/car/CarNav.kt       |   1 +
+ .../headunit/launcher/ui/SettingsScreen.kt    |  15 +
+ .../headunit/launcher/ExternalLinksTest.kt    |  30 +-
+ .../com/headunit/launcher/TripAvoidTest.kt    |  40 ---
+ .../com/headunit/launcher/TripSettingsTest.kt | 106 ++++++
+ 11 files changed, 606 insertions(+), 107 deletions(-)
+ delete mode 100644 app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
+ delete mode 100644 app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/TripSettingsTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index c1dbb2c6..10198eb1 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -8,9 +8,10 @@ import java.net.URLDecoder
+ /** A destination handed over by another app: exact coordinates, or text to search for. */
+ /** [addStop]: asked for as a stop on the way ("add a stop at …"), rather than as where to go instead. */
+ /** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place.
+- *  [noMotorways]: that trip keeps off motorways, whatever the settings say. */
++ *  [settings]: for that trip only, by setting key (null: back to the usual one); [refused]: what the link asked for that can't be set.
++ *  [change]: no new destination, only [settings] for the trip under way. */
+ class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false,
+-    val noMotorways: Boolean = false)
++    val settings: Map<String, String?> = emptyMap(), val refused: List<String> = emptyList(), val change: Boolean = false)
+ 
+ /**
+  * Reads destinations shared from other apps: geo: links, google.navigation: links, Google Maps web links
+@@ -84,12 +85,14 @@ object ExternalLinks {
+             if (intent.equals("stop_navigation", true)) return SharedTarget(null, "", null, stop = true)
+             val stop = intent.equals("add_a_stop", true)
+             val now = intent.equals("start_navigation", true)
+-            val noMw = now && param(text, "avoid").equals("motorways", true)
++            val change = intent.equals("change_trip", true)
++            val asked = if (now || change) TripSettings.read(param(text, "avoid"), param(text, "set")) else TripSettings.Asked(emptyMap(), emptyList())
++            if (change) return SharedTarget(null, "", null, settings = asked.asked, refused = asked.refused, change = true)
+             val qp = ll(q)
+-            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, noMotorways = noMw)
+-            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, noMotorways = noMw)
++            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, settings = asked.asked, refused = asked.refused)
++            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, settings = asked.asked, refused = asked.refused)
+             val p = ll(text.removePrefix("geo:").substringBefore('?'))
+-            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, noMotorways = noMw) else null
++            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, settings = asked.asked, refused = asked.refused) else null
+         }
+         if (lower.startsWith("google.navigation:")) {
+             val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 8e59d910..96c9a525 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -50,6 +50,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** A place picked while a route is being driven: asked about first (Add as a stop / Go here instead). */
+     var choose by mutableStateOf<Place?>(null)
+     var following by mutableStateOf(true)
++    /** The settings of a trip offered to carry on with ([resume]): they count again once it does. */
++    private var resumeTrip: TripSettings? = null
+     // (remembered: it used to start in 3D every time, even if you'd left it in 2D)
+     var tilt3d by mutableStateOf(prefs.b(PreferenceKeys.VIEW_3D, true))
+     var simMode by mutableIntStateOf(0)
+@@ -850,7 +852,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // the app was navigating a moment ago (Android restarted it, e.g. when the screen switched between day and night):
+                 // carry straight on, stops included, without asking
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
+-                if (RouteSync.current == null) TripAvoid.load(d.pos, o.optString("avoid"))?.let { RouteSync.tripAvoid = it }
++                if (RouteSync.current == null) TripSettings.load(d.pos, o.optString("trip"), o.optString("avoid"))?.let { RouteSync.trip = it }
+                 val vs = o.optJSONArray("v")
+                 val stops = if (vs == null) emptyList() else (0 until vs.length()).mapNotNull { i -> try { val q = vs.getJSONObject(i); Place(q.optString("n"), q.optString("s"), LL(q.getDouble("la"), q.getDouble("lo"))) } catch (e: Exception) { null } }
+                 scope.launch {
+@@ -858,7 +860,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                     while (fix == null && n < 40) { delay(500); n++ }
+                     if (route != null) return@launch
+                     // (started again right by the destination, the head unit switched off and on there: you'd arrived)
+-                    if (stops.isEmpty() && fix?.let { Geo.dist(it.pos, d.pos) < 400.0 } == true) { prefs.put(PreferenceKeys.RESUME, "{}"); return@launch }
++                    if (stops.isEmpty() && fix?.let { Geo.dist(it.pos, d.pos) < 400.0 } == true) { dropTripSettings(); prefs.put(PreferenceKeys.RESUME, "{}"); return@launch }
+                     via = stops
+                     toast(L.t("Carrying on to {0}", d.name), 3500)
+                     startRoute(d, 0, keepVia = true, startNow = true)
+@@ -868,7 +870,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // carry on ("Resume trip" on the phone; on Android Auto a card that carries on by itself after a few seconds).
+                 // Not when you're already at the destination
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
+-                if (RouteSync.current == null) TripAvoid.load(d.pos, o.optString("avoid"))?.let { RouteSync.tripAvoid = it }
++                // (its settings come back when you do carry on)
++                resumeTrip = TripSettings.load(d.pos, o.optString("trip"), o.optString("avoid"))
+                 resume = d
+                 scope.launch {
+                     var n = 0
+@@ -3392,28 +3395,69 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** Settings › Junction zoom: -1 further, 0 usual, 1 closer, 2 closest (#415). */
+     private fun junctionZoomLevel(): Int = (prefs.s(PreferenceKeys.JUNCTION_ZOOM, "0").toIntOrNull() ?: 0).coerceIn(-1, 2)
+ 
+-    /** Whether the settings avoid [what] on this trip. */
++    /** Whether the saved settings avoid [what] on this trip. */
+     private fun usuallyAvoids(what: Avoid): Boolean = when (what) {
+-        Avoid.MOTORWAYS -> NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
++        Avoid.MOTORWAYS -> NavigationPolicy.avoidMotorways(prefs.saved(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
+             prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM)
+-        Avoid.TOLLS -> prefs.b(PreferenceKeys.AVOID_TOLL, false)
+-        Avoid.FERRIES -> prefs.b(PreferenceKeys.AVOID_FERRY, false)
++        Avoid.TOLLS -> prefs.saved(PreferenceKeys.AVOID_TOLL, false)
++        Avoid.FERRIES -> prefs.saved(PreferenceKeys.AVOID_FERRY, false)
+     }
+ 
+     /** Whether the trip to [to] avoids [what]: as chosen for that trip, or else as in Settings. */
+-    fun avoids(what: Avoid, to: LL? = dest?.pos): Boolean = to?.let { RouteSync.avoidFor(it) }?.choice?.get(what) ?: usuallyAvoids(what)
++    fun avoids(what: Avoid, to: LL? = dest?.pos): Boolean = tripAvoids(what, to) ?: usuallyAvoids(what)
++    private fun tripAvoids(what: Avoid, to: LL?): Boolean? = to?.let { RouteSync.tripFor(it) }?.values?.get(what.key)?.toBooleanStrictOrNull()
+ 
+     /** Avoids [what] on this trip only, or not, and works the route out again. */
+     fun setTripAvoid(what: Avoid, on: Boolean) {
+         val d = dest ?: return
+         // (the route is still being worked out: a second plan at the same time could finish first)
+         if (busy) return
+-        RouteSync.tripAvoid = TripAvoid.with(RouteSync.avoidFor(d.pos), d.pos, what, on, usuallyAvoids(what))
++        RouteSync.trip = TripSettings.with(RouteSync.tripFor(d.pos), d.pos, what, on, usuallyAvoids(what))
++        replanTrip()
++    }
++
++    /** Works the route out again with this trip's settings, on the other screen too when the trip is under way. */
++    private fun replanTrip() {
++        val d = dest ?: return
+         val underWay = route != null && !previewing
+         rerouteForSettings()
+         if (underWay) RouteSync.replan(this, d)
+     }
+ 
++    /** Changes the settings of the trip under way only ([asked]: null puts one back to the usual), and the route when they matter to it. */
++    fun changeTrip(asked: Map<String, String?>) {
++        val before = RouteSync.trip
++        val d = dest?.takeIf { before == null || before.isFor(it.pos) }
++        val to = d?.pos ?: before?.to ?: return
++        val after = TripSettings.change(before, to, asked)
++        RouteSync.trip = after
++        if (d == null || TripSettings.changed(before, after).none { TripSetting.byKey[it]?.route == true }) return
++        scope.launch {
++            // (a route still being worked out could finish after the new one)
++            var n = 0
++            while (busy && n < 60) { delay(500); n++ }
++            if (dest?.pos == d.pos && !busy) replanTrip()
++        }
++    }
++
++    /** The settings [keys] read differently now, as this trip's settings came or went: what this screen keeps itself follows. */
++    fun tripSettingsChanged(keys: Set<String>) {
++        Vehicle.load(prefs)
++        if (PreferenceKeys.VIEW_3D in keys) prefs.b(PreferenceKeys.VIEW_3D, true).let { on ->
++            if (on != tilt3d) { tilt3d = on; map.setTilt(if (on) 55.0 else 0.0); if (following) fix?.let { onPosition(it, true) } }
++        }
++        val north = if (isCar) PreferenceKeys.NORTH_UP_CAR else PreferenceKeys.NORTH_UP
++        if (north in keys) prefs.b(north, false).let { on ->
++            if (on != northUp) { northUp = on; if (on) { compassDeg = 0.0; map.resetNorth() } else fix?.let { onPosition(it, true) } }
++        }
++        if (PreferenceKeys.CARTHEME in keys) onCarTheme?.invoke()
++    }
++    /** Android Auto: draws the car screen's day or night look again. */
++    var onCarTheme: (() -> Unit)? = null
++
++    /** No trip came of it, or it's over: its settings go. (A trip the other screen is on keeps them.) */
++    private fun dropTripSettings() { if (RouteSync.current == null) RouteSync.trip = null }
++
+     private fun syncRoutePrefs(from: LL? = null, to: LL? = null, newTrip: Boolean = false) {
+         // Avoid motorways on short trips: judged once, from where the trip started (a reroute plans from where you are, and a long
+         // trip would otherwise start avoiding them near the end)
+@@ -3508,7 +3552,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // tolls avoided only in chosen countries (when "Avoid toll roads" itself is off)
+         MapboxRest.offerNoToll = prefs.b(PreferenceKeys.OFFER_NO_TOLL, true) && !avoidToll
+         // (nor when toll roads are allowed for this trip)
+-        MapboxRest.tollCountries = if (avoidToll || to?.let { RouteSync.avoidFor(it) }?.choice?.get(Avoid.TOLLS) == false) emptySet()
++        MapboxRest.tollCountries = if (avoidToll || tripAvoids(Avoid.TOLLS, to) == false) emptySet()
+             else prefs.s(PreferenceKeys.AVOID_TOLL_COUNTRIES, "").split(',').map { it.trim().uppercase() }.filter { it.length == 2 }.toSet()
+     }
+ 
+@@ -3790,8 +3834,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // Walk or Cycle, so it never switches back to driving and starts the countdown by itself)
+         endWalk(); walkDone = null; if (!keepVia) resetTripMode()
+         if (!keepVia) plainEndFor = null
+-        // (what was chosen to avoid was for another trip)
+-        if (!keepVia && RouteSync.current == null && RouteSync.avoidFor(to.pos) == null) RouteSync.tripAvoid = null
++        // (the settings were for another trip)
++        if (!keepVia && RouteSync.tripFor(to.pos) == null) dropTripSettings()
++        // (carrying on with a trip from before: with its own settings)
++        resumeTrip?.let { if (it.isFor(to.pos) && RouteSync.current == null && RouteSync.trip == null) RouteSync.trip = it }
++        resumeTrip = null
+         // a GPX track picked from the search (on the car screen, say): drive it rather than to its start
+         if (to.web.startsWith("gpx:")) { driveTrack(to.web.removePrefix("gpx:")); return }
+         // Changing stops during a live trip keeps its completed share; a genuinely new destination starts at zero.
+@@ -3801,8 +3848,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         syncRoutePrefs(fix?.pos ?: map.center(), to.pos, newTrip = !keepVia)
+         resume = null
+         if (!keepVia) via = emptyList()
+-        if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); return }
+-        val from = fix?.pos ?: map.center() ?: return
++        if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); dropTripSettings(); return }
++        val from = fix?.pos ?: map.center() ?: run { dropTripSettings(); return }
+         if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
+         busy = true
+         routeJob = scope.launch {
+@@ -3892,7 +3939,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                     toast(if (online()) L.t("Weak signal: the route service couldn't be reached. Trying again by itself…") + NetHealth.clockHint()
+                         else L.t("No signal: this route will start by itself as soon as there is a connection"), 6000)
+                     if (waitingFor !== to) waitForSignal(to, departInMin, keepVia)
+-                } else toast(L.t("Route failed: {0}", m), 6000)
++                } else { toast(L.t("Route failed: {0}", m), 6000); if (route == null) dropTripSettings() }
+             } finally { if (routeJob === coroutineContext[Job]) busy = false }
+         }
+     }
+@@ -3945,7 +3992,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         startSaidAt = System.currentTimeMillis()
+         try { startDriven() } catch (e: Exception) { }
+         lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
+-        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("avoid", RouteSync.avoidFor(d.pos)?.save().orEmpty()).put("t", System.currentTimeMillis()).toString()) }
++        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("trip", RouteSync.tripFor(d.pos)?.save().orEmpty()).put("t", System.currentTimeMillis()).toString()) }
+         following = true
+         // Settings > Offline maps > Save every route's map: the Mapbox map along this route, kept for when signal drops
+         try { route?.let { r -> MapboxOffline.autoSaveRoute(ctx, prefs, offlineRouteName(), r.pts, onWifi()) } } catch (e: Throwable) { }
+@@ -4236,7 +4283,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         demoNext = false
+         // (only a trip under way: cancelling a route choice leaves the other screen's trip alone)
+         if (route != null && !previewing) try { RouteSync.ended(this) } catch (e: Exception) { }
+-        else if (previewing && RouteSync.current == null) RouteSync.tripAvoid = null
++        else dropTripSettings()
++        resumeTrip = null
+         itineraryOpen = false
+         cancelWaiting()
+         map.stopFly()
+@@ -5325,12 +5373,19 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+      * isn't one. The other screen (phone or car) follows through [RouteSync].
+      */
+     fun handsFree(t: SharedTarget): Boolean {
+-        if (!t.stop && !t.startNow) return false
++        if (!t.stop && !t.startNow && !t.change) return false
++        val refused = if (t.refused.isEmpty()) null else L.t("Not a setting for one trip: {0}", t.refused.joinToString(", "))
++        if (t.change) {
++            if (dest == null || route == null) toast(L.t("No trip under way"), 4000)
++            else { changeTrip(t.settings); toast(refused ?: L.t("Settings changed for this trip only"), 5000) }
++            return true
++        }
+         // (a route still being looked up or planned would otherwise start by itself after a stop, or over a newer destination)
+         val planning = routeJob?.isActive == true
+         if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
+         if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
+-        fun go(p: Place) { if (driving()) endRoute(); RouteSync.tripAvoid = if (t.noMotorways) TripAvoid(p.pos, mapOf(Avoid.MOTORWAYS to true)) else null; startRoute(p, startNow = true) }
++        fun go(p: Place) { if (driving()) endRoute(); resumeTrip = null
++            RouteSync.trip = TripSettings.change(null, p.pos, t.settings); startRoute(p, startNow = true); if (refused != null) toast(refused, 7000) }
+         val q = t.query?.trim().orEmpty()
+         val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
+         when {
+@@ -7767,7 +7822,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var lastBeat = 0L
+ 
+     /** "Not now" on the offer to carry on: it's forgotten. */
+-    fun forgetResume() { resume = null; if (route == null) RouteSync.tripAvoid = null; prefs.put(PreferenceKeys.RESUME, "{}") }
++    fun forgetResume() { resume = null; resumeTrip = null; if (route == null) dropTripSettings(); prefs.put(PreferenceKeys.RESUME, "{}") }
+ 
+     /** A trip ended by itself while you were stopped part way (see onPosition): kept as paused, to offer for 3 hours (#pc4096). */
+     private fun keepPaused(saved: String) {
+@@ -7786,7 +7841,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val d = dest ?: return
+         try {
+             val o = org.json.JSONObject(prefs.s(PreferenceKeys.RESUME, "{}"))
+-            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("avoid", RouteSync.avoidFor(d.pos)?.save().orEmpty()).put("b", now)
++            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("trip", RouteSync.tripFor(d.pos)?.save().orEmpty()).put("b", now)
+             if (!o.has("t")) o.put("t", now)
+             val a = org.json.JSONArray()
+             for (v in via) a.put(org.json.JSONObject().put("n", v.name).put("s", v.sub).put("la", v.pos.lat).put("lo", v.pos.lon))
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index c3c048dc..a30b53bb 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -626,10 +626,15 @@ class Prefs(ctx: Context) {
+ 
+     private fun state(k: String): MutableState<String?> = synchronized(LOCK) { states.getOrPut(k) { mutableStateOf(raw[k]) } }
+ 
+-    fun s(k: String, d: String) = state(k).value ?: d
+-    fun b(k: String, d: Boolean) = state(k).value?.toBooleanStrictOrNull() ?: d
+-    fun i(k: String, d: Int) = state(k).value?.toIntOrNull() ?: d
+-    fun f(k: String, d: Float) = state(k).value?.toFloatOrNull() ?: d
++    /** What a setting is now: as given for the trip under way ([TripSettings]), or else as saved. */
++    private fun now(k: String): String? = RouteSync.trip?.values?.get(k) ?: state(k).value
++
++    fun s(k: String, d: String) = now(k) ?: d
++    fun b(k: String, d: Boolean) = now(k)?.toBooleanStrictOrNull() ?: d
++    fun i(k: String, d: Int) = now(k)?.toIntOrNull() ?: d
++    fun f(k: String, d: Float) = now(k)?.toFloatOrNull() ?: d
++    /** The saved setting, whatever the trip under way has. */
++    fun saved(k: String, d: Boolean) = state(k).value?.toBooleanStrictOrNull() ?: d
+ 
+     /** Settings › Turn card colour: what you picked, or with none picked blue in the Horizon theme and the road signs' colours in Classic. */
+     fun turnCardColour(): String = s(PreferenceKeys.TURN_CARD_COLOUR, "signs")
+@@ -667,7 +672,12 @@ class Prefs(ctx: Context) {
+     }
+ 
+     fun put(k: String, v: Any) {
+-        val s = v.toString()
++        save(k, v.toString())
++        // (changed by hand during a trip that had its own value for it: what was picked counts from now on)
++        RouteSync.dropTripSetting(k)
++    }
++
++    private fun save(k: String, s: String) {
+         // nothing changed: no disk write and nothing on screen is redrawn
+         synchronized(LOCK) { if (raw[k] == s) return; raw[k] = s }
+         state(k).value = s
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+index 2a53747f..cf63e098 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+@@ -16,11 +16,23 @@ object RouteSync {
+     /** The trip under way (destination and stops), so an engine that starts later joins it. */
+     @Volatile var current: Pair<Place, List<Place>>? = null
+         private set
+-    /** What was chosen to avoid for one trip, on the route's screen or by the link that started it (null: as in Settings). */
+-    var tripAvoid by androidx.compose.runtime.mutableStateOf<TripAvoid?>(null)
++    private var tripNow by androidx.compose.runtime.mutableStateOf<TripSettings?>(null)
++    /** The settings for this trip only, from the route's screen or the link that started it (null: all as saved). */
++    var trip: TripSettings?
++        get() = tripNow
++        set(v) {
++            val changed = TripSettings.changed(tripNow, v)
++            tripNow = v
++            if (changed.isEmpty()) return
++            val es = synchronized(engines) { engines.toList() }
++            if (es.isNotEmpty()) android.os.Handler(android.os.Looper.getMainLooper()).post { for (e in es) try { e.tripSettingsChanged(changed) } catch (x: Exception) { } }
++        }
++
++    /** The settings for the trip to [to], if it's that trip. */
++    fun tripFor(to: LL): TripSettings? = trip?.takeIf { it.isFor(to) }
+ 
+-    /** The choices for the trip to [to], if it's that trip. */
+-    fun avoidFor(to: LL): TripAvoid? = tripAvoid?.takeIf { it.isFor(to) }
++    /** The saved setting [key] counts again for the rest of the trip. */
++    fun dropTripSetting(key: String) { trip?.let { if (key in it.values) trip = it.without(key) } }
+ 
+     /** True while an Android Auto screen is connected (for the phone's "navigating on your car" screen). */
+     var carOn by androidx.compose.runtime.mutableStateOf(false)
+@@ -75,10 +87,12 @@ object RouteSync {
+     fun started(from: NavEngine, dest: Place, via: List<Place>) {
+         if (applying) return
+         current = dest to via
++        // (a trip to somewhere else: the settings were for the one before)
++        if (tripFor(dest.pos) == null) trip = null
+         for (e in others(from)) apply { e.followRoute(dest, via) }
+     }
+ 
+-    /** What to avoid changed on [from] during the trip to [dest]: the other screen, on the same trip, works its route out again too. */
++    /** How to route changed on [from] during the trip to [dest]: the other screen, on the same trip, works its route out again too. */
+     fun replan(from: NavEngine, dest: Place) {
+         for (e in others(from)) if (e.route != null && !e.previewing && e.dest?.let { Geo.dist(it.pos, dest.pos) < 300.0 } == true) apply { e.rerouteForSettings() }
+     }
+@@ -90,7 +104,7 @@ object RouteSync {
+     fun ended(from: NavEngine) {
+         // an engine that has already left (the car screen being unplugged) doesn't end the phone's trip
+         if (applying || synchronized(engines) { from !in engines }) return
+-        current = null; tripAvoid = null
++        current = null; trip = null
+         for (e in others(from)) if (e.route != null) apply { e.endRoute() }
+     }
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt b/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
+deleted file mode 100644
+index 3ce4bf54..00000000
+--- a/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
++++ /dev/null
+@@ -1,25 +0,0 @@
+-package com.headunit.launcher
+-
+-/** What one trip can keep off, whatever the settings say. [id] is how a trip under way is saved. */
+-enum class Avoid(val id: String) { MOTORWAYS("motorways"), TOLLS("tolls"), FERRIES("ferries") }
+-
+-/** The choices made for the trip to [to] only: true avoids, false allows it even when the settings avoid it. The rest follows the settings. */
+-data class TripAvoid(val to: LL, val choice: Map<Avoid, Boolean>) {
+-    /** Whether [p] is where this trip goes (a route may end at the street entrance, a little way from the place itself). */
+-    fun isFor(p: LL): Boolean = Geo.dist(to, p) < 300.0
+-
+-    /** "motorways,-tolls": motorways avoided, toll roads allowed. */
+-    fun save(): String = choice.entries.joinToString(",") { (if (it.value) "" else "-") + it.key.id }
+-
+-    companion object {
+-        fun load(to: LL, saved: String): TripAvoid? = saved.split(',').mapNotNull { s ->
+-            Avoid.entries.firstOrNull { it.id == s.removePrefix("-") }?.let { it to !s.startsWith("-") }
+-        }.toMap().takeIf { it.isNotEmpty() }?.let { TripAvoid(to, it) }
+-
+-        /** [old] with [what] set to [on]; a choice that is what the settings do anyway ([usual]) needs no keeping. */
+-        fun with(old: TripAvoid?, to: LL, what: Avoid, on: Boolean, usual: Boolean): TripAvoid? {
+-            val choice = old?.choice.orEmpty().let { if (on == usual) it - what else it + (what to on) }
+-            return if (choice.isEmpty()) null else TripAvoid(to, choice)
+-        }
+-    }
+-}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt b/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
+new file mode 100644
+index 00000000..7fd460ab
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
+@@ -0,0 +1,338 @@
++package com.headunit.launcher
++
++/** What one trip can keep off, whatever the settings say. [id] is its name in links, [key] the setting it stands for. */
++enum class Avoid(val id: String, val key: String) {
++    MOTORWAYS("motorways", PreferenceKeys.AVOID_MOTORWAY), TOLLS("tolls", PreferenceKeys.AVOID_TOLL), FERRIES("ferries", PreferenceKeys.AVOID_FERRY)
++}
++
++/**
++ * Settings for the trip to [to] only, by setting key: [Prefs] reads them before the saved ones, which are never touched. They go with
++ * the trip, and a setting changed by hand during the trip takes over from its value here.
++ */
++data class TripSettings(val to: LL, val values: Map<String, String>) {
++    /** Whether [p] is where this trip goes (a route may end at the street entrance, a little way from the place itself). */
++    fun isFor(p: LL): Boolean = Geo.dist(to, p) < 300.0
++
++    /** Without the setting [key]; null when nothing is left. */
++    fun without(key: String): TripSettings? = (values - key).takeIf { it.isNotEmpty() }?.let { TripSettings(to, it) }
++
++    /** "key:value,key:value", in the form [read] takes. */
++    fun save(): String = values.entries.joinToString(",") { it.key + ":" + it.value.replace(',', '/').ifEmpty { "auto" } }
++
++    /** [asked] settings (null: back to the usual one) and what couldn't be used, as written. */
++    class Asked(val asked: Map<String, String?>, val refused: List<String>)
++
++    companion object {
++        fun of(to: LL, values: Map<String, String>): TripSettings? = if (values.isEmpty()) null else TripSettings(to, values)
++
++        /** Reads a link's [avoid] ("motorways,-tolls": motorways avoided, toll roads allowed) and [set] ("key:value,key:value"). */
++        fun read(avoid: String?, set: String?): Asked {
++            val asked = LinkedHashMap<String, String?>()
++            val refused = ArrayList<String>()
++            for (s in avoid.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
++                val a = Avoid.entries.firstOrNull { it.id.equals(s.removePrefix("-"), true) }
++                if (a != null) asked[a.key] = (!s.startsWith("-")).toString() else refused += s
++            }
++            for (s in set.orEmpty().split(',').map { it.trim() }.filter { it.isNotEmpty() }) {
++                val spec = TripSetting.byKey[s.substringBefore(':').trim().lowercase()]
++                val v = s.substringAfter(':', "").trim()
++                val value = if (v.isEmpty()) null else spec?.read?.invoke(v)
++                if (spec != null && v.equals("default", true)) asked[spec.key] = null
++                else if (spec != null && value != null) asked[spec.key] = value
++                else refused += s
++            }
++            return Asked(asked, refused.map { it.take(40) }.take(20))
++        }
++
++        /** A trip's settings as saved with it ([avoid]: as saved by an earlier version). */
++        fun load(to: LL, saved: String, avoid: String = ""): TripSettings? =
++            of(to, read(avoid, saved).asked.mapNotNull { (k, v) -> v?.let { k to it } }.toMap())
++
++        /** [old] with [asked] laid over it. */
++        fun change(old: TripSettings?, to: LL, asked: Map<String, String?>): TripSettings? {
++            val values = LinkedHashMap(old?.values.orEmpty())
++            for ((k, v) in asked) if (v == null) values.remove(k) else values[k] = v
++            return of(to, values)
++        }
++
++        /** [old] with [what] set to [on]; a choice that is what the settings do anyway ([usual]) needs no keeping. */
++        fun with(old: TripSettings?, to: LL, what: Avoid, on: Boolean, usual: Boolean): TripSettings? =
++            change(old, to, mapOf(what.key to if (on == usual) null else on.toString()))
++
++        /** The settings that read differently after going from [a] to [b]. */
++        fun changed(a: TripSettings?, b: TripSettings?): Set<String> {
++            val x = a?.values.orEmpty(); val y = b?.values.orEmpty()
++            return (x.keys + y.keys).filter { x[it] != y[it] }.toSet()
++        }
++    }
++}
++
++/**
++ * A setting that can be given for one trip. Any app or web page can open a link that starts a trip, so only these can be set: never
++ * keys, places, backups, pairing or sharing. [route]: the route is worked out again when it changes. [read] turns a link's text into
++ * the value as it's saved, or null when it isn't one the setting takes.
++ */
++class TripSetting(val key: String, val title: String, val route: Boolean = false, val read: (String) -> String?) {
++    companion object {
++        private fun onOff(key: String, title: String, route: Boolean = false) = TripSetting(key, title, route) {
++            when (it.lowercase()) { "on", "true", "yes", "1" -> "true"; "off", "false", "no", "0" -> "false"; else -> null }
++        }
++        /** One of [options]; "" (the automatic choice) is written as auto. */
++        private fun pick(key: String, title: String, vararg options: String, route: Boolean = false) = TripSetting(key, title, route) { v ->
++            options.firstOrNull { it.equals(v, true) } ?: "".takeIf { v.equals("auto", true) && "" in options }
++        }
++        private fun number(key: String, title: String, range: IntRange, or: Int? = null, route: Boolean = false) = TripSetting(key, title, route) { v ->
++            v.toIntOrNull()?.takeIf { it in range || it == or }?.toString()
++        }
++        private val hex = Regex("#?[0-9a-fA-F]{6}")
++        private fun colour(key: String, title: String) = TripSetting(key, title) { v -> if (hex.matches(v)) "#" + v.removePrefix("#").uppercase() else null }
++        private val clock = Regex("([01]\\d|2[0-3]):[0-5]\\d")
++        private fun time(key: String, title: String) = TripSetting(key, title) { v -> v.takeIf { clock.matches(it) } }
++        /** Any of [options], divided by / (a comma divides settings); none for no one of them, saved as [none]. */
++        private fun several(key: String, title: String, options: Set<String>, none: String, route: Boolean = false) = TripSetting(key, title, route) { v ->
++            if (v.equals("none", true) || v.equals("auto", true)) none
++            else v.split('/').map { p -> options.firstOrNull { it.equals(p.trim(), true) } }.takeIf { null !in it }?.distinct()?.joinToString(",")
++        }
++
++        val all: List<TripSetting> = listOf(
++            // routes
++            onOff(PreferenceKeys.AVOID_MOTORWAY, "Avoid motorways", true),
++            onOff(PreferenceKeys.AVOID_MOTORWAY_SHORT, "Avoid motorways on short trips", true),
++            number(PreferenceKeys.AVOID_MOTORWAY_UNDER, "Short trips: under", 1000..500000, route = true),
++            onOff(PreferenceKeys.AVOID_TOLL, "Avoid toll roads", true),
++            several(PreferenceKeys.AVOID_TOLL_COUNTRIES, "Avoid tolls only in", setOf("FR", "IT", "ES", "PT", "AT", "CH", "SI", "HR", "PL", "CZ", "HU", "GR", "IE", "NO", "US"), "", true),
++            onOff(PreferenceKeys.OFFER_NO_TOLL, "Offer a route without tolls", true),
++            onOff(PreferenceKeys.AVOID_FERRY, "Avoid ferries", true),
++            onOff(PreferenceKeys.AVOID_TRAIN, "Avoid car trains", true),
++            onOff(PreferenceKeys.AVOID_UNPAVED, "Avoid unpaved roads", true),
++            onOff(PreferenceKeys.AVOIDZONES, "Avoid Clean Air Zones and ULEZ", true),
++            onOff(PreferenceKeys.ROUTE_ECO, "Eco routes", true),
++            onOff(PreferenceKeys.PREFER_SIMPLE, "Prefer simpler routes", true),
++            onOff(PreferenceKeys.PREFER_MAIN_ROADS, "Prefer main roads", true),
++            onOff(PreferenceKeys.ARRIVE_SIDE, "Arrive on your side of the road", true),
++            pick(PreferenceKeys.DATAPROV, "Routes and traffic from", "auto", "tomtom", "mapbox", route = true),
++            pick(PreferenceKeys.VEHICLE, "Vehicle", "car", "motorcycle", "lorry", route = true),
++            number(PreferenceKeys.TOP_SPEED, "Top speed for arrival times", 40..120, 0, true),
++            pick(PreferenceKeys.TOP_SPEED_UNIT, "Top speed unit", "mph", "kmh", route = true),
++            number(PreferenceKeys.LORRY_HEIGHT, "Height", 200..500, route = true),
++            number(PreferenceKeys.LORRY_WIDTH, "Width", 180..300, route = true),
++            number(PreferenceKeys.LORRY_LENGTH, "Length", 500..2500, route = true),
++            number(PreferenceKeys.LORRY_WEIGHT, "Weight", 35..600, route = true),
++            number(PreferenceKeys.LORRY_AXLE, "Axle weight", 50..200, route = true),
++            onOff(PreferenceKeys.LORRY_HAZMAT, "Hazardous goods", true),
++            onOff(PreferenceKeys.FASTER_ROUTE, "Offer faster routes"),
++            onOff(PreferenceKeys.LIVE_ALTERNATIVES, "Keep other routes on the map"),
++            onOff(PreferenceKeys.SMARTFUEL, "Suggest a fuel stop on long trips"),
++            // sound and voice
++            number(PreferenceKeys.SOUND_MODE, "Spoken guidance", 0..2),
++            TripSetting(PreferenceKeys.VOICE_NAME, "Voice") { v -> if (v.equals("auto", true)) "" else v.takeIf { it.length <= 80 && it.none { c -> c.isISOControl() || c == '/' || c == '\\' } } },
++            number(PreferenceKeys.VOICE_GAIN, "Voice boost", 0..18),
++            number(PreferenceKeys.CHIME_VOL, "Chime volume", 5..100),
++            pick(PreferenceKeys.VOICE_CHANNEL, "Voice channel", "nav", "media", "notif", "alarm", "ring"),
++            pick(PreferenceKeys.VOICE_OUT, "Voice comes out of", "auto", "phone"),
++            onOff(PreferenceKeys.VOICE_PAUSES_MUSIC, "Pause the music for the voice"),
++            onOff(PreferenceKeys.VOICE_VIA_APP, "Play the voice like the chimes"),
++            onOff(PreferenceKeys.VOICE_ROADS, "Say road names"),
++            onOff(PreferenceKeys.LANDMARK_DIRS, "Landmarks in directions"),
++            onOff(PreferenceKeys.SMARTVOICE, "Smarter directions"),
++            onOff(PreferenceKeys.WALK_VOICE, "Walking and cycling directions"),
++            // alerts
++            onOff(PreferenceKeys.SPEEDWARN, "Warn when over the limit"),
++            pick(PreferenceKeys.TRAFFIC_WARNING, "Warn when over by", "0", "5", "10"),
++            onOff(PreferenceKeys.FLASH_OVER, "Flash the sign when over"),
++            onOff(PreferenceKeys.FLASH_PCT, "Flash by % of the limit"),
++            pick(PreferenceKeys.FLASH_TOWN, "Flash in towns", "5", "10", "15", "20"),
++            pick(PreferenceKeys.FLASH_OUT, "Flash outside towns", "5", "10", "15", "20"),
++            onOff(PreferenceKeys.LIMIT_SOUNDS, "Speed limit sounds"),
++            onOff(PreferenceKeys.SAY_SLOW_DOWN, "Say \"Slow down\""),
++            pick(PreferenceKeys.SPEED_ALERT_SOUND, "Speed alert sound", "double", "siren", "buzz"),
++            number(PreferenceKeys.ALERT_TOP_SPEED, "Top speed alert", 30..200, 0),
++            onOff(PreferenceKeys.SAY_TOP_SPEED, "Say \"Slow down\" at top speed"),
++            onOff(PreferenceKeys.LIMITCHANGE, "Say when the limit changes"),
++            onOff(PreferenceKeys.LIMIT_UP_TOO, "Also when it goes up"),
++            pick(PreferenceKeys.LIMITCHANGE_HOW, "How the limit is said", "both", "voice", "chime"),
++            onOff(PreferenceKeys.LIMIT_POPUP, "Pop-up when the limit changes"),
++            onOff(PreferenceKeys.NEXT_LIMIT, "Upcoming speed limits"),
++            onOff(PreferenceKeys.LIMITEST, "Show estimated limits"),
++            onOff(PreferenceKeys.CAMERA_WARNINGS, "Speed cameras"),
++            pick(PreferenceKeys.CAM_HOW, "How cameras are said", "both", "voice", "chime", "silent"),
++            onOff(PreferenceKeys.CAM_POPUP, "Camera pop-up"),
++            onOff(PreferenceKeys.AVGZONES, "Average speed checks"),
++            onOff(PreferenceKeys.ALL_POPUPS, "Other warnings as pop-ups"),
++            onOff(PreferenceKeys.INCIDENTS, "Roadworks and incidents"),
++            onOff("roadworkswarn", "Roadworks warnings"),
++            onOff(PreferenceKeys.POLICE_WARN, "Police warnings"),
++            onOff(PreferenceKeys.POLICEALERTS, "Warn about reports ahead"),
++            onOff(PreferenceKeys.WRONGWAY, "Wrong-way warning"),
++            onOff(PreferenceKeys.BUMPS, "Speed bumps"),
++            onOff(PreferenceKeys.BEND_WARN, "Sharp bends"),
++            onOff(PreferenceKeys.SCHOOLS, "Schools at school-run times"),
++            onOff(PreferenceKeys.RAILFORD, "Level crossings and fords"),
++            onOff(PreferenceKeys.STOP_SIGNS, "Stop signs"),
++            onOff(PreferenceKeys.ZONEWARN, "Clean Air Zones and ULEZ"),
++            onOff(PreferenceKeys.BREAKREMIND, "Break reminder after 2 hours"),
++            onOff(PreferenceKeys.WXADVICE, "Weather advice"),
++            // guidance on screen
++            pick(PreferenceKeys.TURN_CARD_COLOUR, "Turn card colour", "blue", "green", "black", "grey", "navy", "purple", "signs"),
++            onOff(PreferenceKeys.UKSIGNS, "Road signs on the turn card"),
++            onOff(PreferenceKeys.LIVECARD, "Living turn card"),
++            onOff(PreferenceKeys.LANE_STRIP, "Lane guidance on the turn card"),
++            pick(PreferenceKeys.LANE_STYLE, "Lane guidance style", "road", "classic"),
++            pick(PreferenceKeys.THEN_MODE, "Next turn on the turn card", "close", "always", "off"),
++            pick(PreferenceKeys.THEN_STYLE, "Next turn shown as", "row", "icon"),
++            onOff(PreferenceKeys.TURN_FULL_FAR, "Full turn card when the turn is far off"),
++            onOff(PreferenceKeys.JUNCTION_PICS, "Junction pictures"),
++            onOff(PreferenceKeys.LANEMAP, "Lanes on the map"),
++            pick(PreferenceKeys.LANE_MAP_STYLE, "Lanes shown as", "lit", "closeup", "sign"),
++            onOff(PreferenceKeys.ROUTEBAR, "Route bar on the trip card"),
++            onOff(PreferenceKeys.SERVICESCARD, "Next services card"),
++            onOff(PreferenceKeys.HAZARDRADAR, "Hazard radar"),
++            onOff(PreferenceKeys.SHEET_BAR_FULL, "Full-size route bar"),
++            onOff(PreferenceKeys.SHEET_NEXT_STOP, "Always show the next stop"),
++            onOff(PreferenceKeys.SHEET_CHIPS, "Always show services and weather"),
++            onOff(PreferenceKeys.SHEET_FUEL, "Always show fuel cost"),
++            onOff(PreferenceKeys.LIVE_FUEL, "Live fuel cost"),
++            onOff(PreferenceKeys.ARRIVALFX, "Arrival moment"),
++            onOff(PreferenceKeys.ARRIVAL_PLACE, "Light up your destination"),
++            onOff(PreferenceKeys.PARKPROMPT, "Parking near your destination"),
++            onOff(PreferenceKeys.ROUTEBACK, "Route back"),
++            onOff(PreferenceKeys.TURN_NOTIF, "Next turn in the notification"),
++            // the view
++            onOff(PreferenceKeys.VIEW_3D, "3D view"),
++            onOff(PreferenceKeys.NORTH_UP, "North up"),
++            onOff(PreferenceKeys.NORTH_UP_CAR, "North up on the car screen"),
++            onOff(PreferenceKeys.AUTO_ZOOM, "Auto zoom"),
++            onOff(PreferenceKeys.KEEP_ZOOM, "Keep my zoom while driving"),
++            onOff(PreferenceKeys.CLOSE_VIEW, "Close road view"),
++            onOff(PreferenceKeys.LANE_VIEW, "Zoom in on lanes before a junction"),
++            onOff(PreferenceKeys.JUNCTION_VIEW, "Junction close-up"),
++            pick(PreferenceKeys.JUNCTION_ZOOM, "Junction zoom", "-1", "0", "1", "2"),
++            onOff(PreferenceKeys.TURN2D, "Flatten the map to 2D at turns"),
++            onOff(PreferenceKeys.SPEEDTILT, "Tilt with speed"),
++            number(PreferenceKeys.TILT_WIDE, "Tilt on a wide screen", 30..65, 0),
++            number(PreferenceKeys.TILT_TALL, "Tilt on a tall screen", 30..65, 0),
++            number(PreferenceKeys.TILT_CAR, "Tilt on Android Auto", 30..65, 0),
++            onOff(PreferenceKeys.ORBIT, "Circle the car when stopped"),
++            onOff(PreferenceKeys.STOPPED_OVERVIEW, "Traffic overview when stopped"),
++            // the map
++            pick(PreferenceKeys.THEME, "Day and night", "auto", "phone", "lights", "sun", "times", "day", "night", "dusk"),
++            time(PreferenceKeys.NIGHT_FROM, "Night starts at"),
++            time(PreferenceKeys.DAY_FROM, "Day starts at"),
++            pick(PreferenceKeys.CARTHEME, "Day and night on the car screen", "car", "sun", "phone", "day", "night", "dusk"),
++            onOff(PreferenceKeys.NIGHT_AS_DUSK, "Night looks like dusk"),
++            pick(PreferenceKeys.MAP_STYLE, "Map source", "", "mapbox", "tomtom", "osm"),
++            pick(PreferenceKeys.MAP_DETAIL, "Map detail", "full", "lite", "lightest"),
++            pick(PreferenceKeys.MAP_COLOURS, "Map colours", "mapbox", "horizon", "twilight", "faded", "grey", "ember", "mono", "forest", "arctic", "contrast", "sepia", "neon", "pastel"),
++            pick(PreferenceKeys.MAP_FONT, "Font", "", "Roboto", "Open Sans", "Inter", "Lato", "Montserrat"),
++            onOff(PreferenceKeys.SATELLITE, "Satellite"),
++            onOff(PreferenceKeys.PATHS, "Footpaths and trails"),
++            pick(PreferenceKeys.HD_ROADS, "HD roads", "auto", "on", "off"),
++            onOff(PreferenceKeys.MOONLIT, "Moonlight at night"),
++            onOff(PreferenceKeys.SHADOWS, "Shadows"),
++            onOff(PreferenceKeys.SUN_REAL, "Sun in its real place"),
++            number(PreferenceKeys.NIGHT_BRIGHT, "Night brightness", 30..200),
++            onOff(PreferenceKeys.HILLSHADE, "Hill shading"),
++            onOff(PreferenceKeys.BUILDINGS_3D, "3D buildings"),
++            onOff(PreferenceKeys.FACADES, "Detailed building fronts"),
++            onOff(PreferenceKeys.LANDMARKS3D, "3D landmarks"),
++            onOff(PreferenceKeys.TERRAIN, "3D hills and valleys"),
++            onOff(PreferenceKeys.TREES, "Trees in parks"),
++            onOff(PreferenceKeys.CLEARVIEW, "Keep the road ahead clear"),
++            onOff(PreferenceKeys.NIGHTSKY, "Night sky in 3D"),
++            onOff(PreferenceKeys.RAIN_EFFECTS, "Live weather"),
++            onOff(PreferenceKeys.WX_RAIN, "Rain on the map"),
++            onOff(PreferenceKeys.WX_SNOW, "Snow on the map"),
++            onOff(PreferenceKeys.WX_FOG, "Fog and mist on the map"),
++            onOff(PreferenceKeys.SKYWEATHER, "Haze towards the horizon"),
++            onOff(PreferenceKeys.ROUTEWX, "Weather on the route"),
++            onOff(PreferenceKeys.RAIN_RADAR, "Rain radar layer"),
++            onOff(PreferenceKeys.FAVS_ON_MAP, "Saved places on the map"),
++            onOff(PreferenceKeys.POI_FUEL, "Petrol stations"),
++            onOff(PreferenceKeys.POI_EV, "Chargers"),
++            onOff(PreferenceKeys.POI_PARK, "Car parks"),
++            onOff(PreferenceKeys.TRAFFIC, "Live traffic"),
++            onOff(PreferenceKeys.ROUTETRAFFICONLY, "Only show traffic on your route while navigating"),
++            onOff(PreferenceKeys.TRAFFIC_GREEN, "Light traffic in green"),
++            onOff(PreferenceKeys.BLEND_TRAFFIC, "Blend traffic colours"),
++            onOff(PreferenceKeys.SIGNALS, "Traffic lights"),
++            onOff(PreferenceKeys.HAZARD_ICONS, "Speed cameras and roadworks"),
++            onOff(PreferenceKeys.ZEBRAS, "Zebra crossings"),
++            onOff(PreferenceKeys.ALPR_CAMS, "Number-plate cameras"),
++            onOff(PreferenceKeys.FURNITURE3D, "3D street lamps, traffic lights and cameras"),
++            onOff(PreferenceKeys.LAMPS, "Street lamps"),
++            number(PreferenceKeys.LIGHT_SIZE, "Traffic light size", 40..150),
++            number(PreferenceKeys.CAM_SIZE, "Speed camera size", 50..350),
++            number(PreferenceKeys.HAZ_SIZE, "Hazard sign size", 50..300),
++            number(PreferenceKeys.ROUTE_LIMIT_SIZE, "Limit sign size on the route", 50..250),
++            // the arrow and the route line
++            pick(PreferenceKeys.LOCATOR, "Locator", "arrow", "car", "model", "flat"),
++            colour(PreferenceKeys.CAR_COLOUR, "Car colour"),
++            colour(PreferenceKeys.ARROW_COLOUR, "Arrow colour"),
++            number(PreferenceKeys.ARROW_PERCENT, "Arrow size", 60..500),
++            onOff(PreferenceKeys.BEAM, "Headlight beam at night"),
++            onOff(PreferenceKeys.ARROW_SIDE, "Keep the arrow to the side"),
++            colour(PreferenceKeys.ROUTE_COLOUR, "Route line colour"),
++            colour(PreferenceKeys.ALT_ROUTE_COLOUR, "Alternative route line colour"),
++            onOff(PreferenceKeys.TURNARROWS, "Turn arrow on the route"),
++            onOff(PreferenceKeys.ROUTECHEVRONS, "Chevrons along the route"),
++            onOff(PreferenceKeys.RIBBON, "Route ribbon"),
++            onOff(PreferenceKeys.ROUTEFLOW, "Flowing light along the route"),
++            onOff(PreferenceKeys.FLAGS_3D, "3D flags"),
++            // the screen
++            number(PreferenceKeys.BRIGHT, "Brightness", 10..100),
++            onOff(PreferenceKeys.DIMNIGHT, "Dim the screen at night"),
++            onOff(PreferenceKeys.DIMTUNNEL, "Dim the screen in tunnels"),
++            onOff(PreferenceKeys.TUNNELDIM, "Dim the map in tunnels"),
++            onOff(PreferenceKeys.KEEPON, "Keep the screen on"),
++            onOff(PreferenceKeys.FULLSCREEN, "Full screen"),
++            pick(PreferenceKeys.APP_STYLE, "App theme", "classic", "horizon"),
++            onOff(PreferenceKeys.GLASS, "Glass panels"),
++            number(PreferenceKeys.MAIN_CARD_SIZE, "Card size", 70..150),
++            number(PreferenceKeys.TURN_ARROW, "Turn arrow size", 80..200),
++            number(PreferenceKeys.TURN_WIDTH, "Turn card width", 60..130),
++            number(PreferenceKeys.TURN_HEIGHT, "Turn card height", 70..130),
++            number(PreferenceKeys.MAIN_BUTTON_SIZE, "Button size", 70..150),
++            number(PreferenceKeys.MAIN_TEXT_SIZE, "Text size", 70..150),
++            number(PreferenceKeys.ROAD_NAME_SIZE, "Road name size", 70..200),
++            onOff(PreferenceKeys.SHOW_LIMITS, "Show speed limits"),
++            pick(PreferenceKeys.LIMIT_SOURCE, "Speed limit source", "auto", "mapbox", "tomtom"),
++            onOff(PreferenceKeys.MAPSPEED, "Your speed next to the limit"),
++            onOff(PreferenceKeys.SPEEDRING, "Speedometer ring"),
++            onOff(PreferenceKeys.SPEED_SWAP, "Big speed limit sign"),
++            number(PreferenceKeys.SPEED_SIZE, "Speed limit and speedometer size", 50..200),
++            pick(PreferenceKeys.SPEED_POS, "Speed position", "bottom", "middle", "top"),
++            pick(PreferenceKeys.CARDS_SIDE, "Turn card position", "auto", "left", "right"),
++            pick(PreferenceKeys.TRIP_POS, "Trip card position", "auto", "left", "centre", "right"),
++            pick(PreferenceKeys.SPEED_SIDE, "Speedometer position", "auto", "left", "right"),
++            pick(PreferenceKeys.ROAD_NAME_AT, "Where the road name goes", "arrow", "bottom", "off"),
++            onOff(PreferenceKeys.ROAD_AREA, "Town or district after the road name"),
++            onOff(PreferenceKeys.CRUISE_HEADING, "Heading next to the road name"),
++            onOff(PreferenceKeys.DRIVESIMPLE, "Fewer buttons while driving"),
++            several(PreferenceKeys.RAIL_HIDDEN, "Map buttons hidden", setOf("compass", "report", "sound", "routes", "clean", "overview"), "none"),
++            onOff(PreferenceKeys.PIP, "Picture in picture"),
++            onOff(PreferenceKeys.CLOCK_MAP, "Clock on the map"),
++            onOff(PreferenceKeys.DRIVELOCK, "Lock typing while driving"),
++            onOff(PreferenceKeys.MEDIA_BAR, "Media controls"),
++            pick(PreferenceKeys.DISTANCE_UNIT, "Distance and speed", "mi", "km"),
++            pick(PreferenceKeys.CLOCK, "Clock", "auto", "24", "12"),
++            pick(PreferenceKeys.TEMPERATURE_UNIT, "Temperature", "C", "F"),
++            // the car screen
++            pick(PreferenceKeys.CAR_COOL, "Cool running", "off", "auto", "always"),
++            onOff(PreferenceKeys.CAR_GPS, "Use the car's GPS"),
++            onOff(PreferenceKeys.CAR_PHONE_BATTERY, "Phone battery on the car screen"),
++            onOff(PreferenceKeys.CAR_SOUND_BTN, "Sound button on the map"),
++            pick(PreferenceKeys.CAR_TRIP_POS, "Trip card on the car screen", "auto", "centre", "right"),
++            pick(PreferenceKeys.CAR_SPLIT_TRIP, "Trip card in split screen", "bar", "column"),
++            pick(PreferenceKeys.CAR_SPEED_STYLE, "Speedometer style on the car screen", "app", "compact"),
++            number(PreferenceKeys.CARSCALE, "Overall size on the car screen", 40..300),
++            number(PreferenceKeys.CAR_SPEED_SIZE, "Speedometer and speed-limit sign size", 40..180),
++            number(PreferenceKeys.CAR_LIMIT_SIZE, "Speed-limit sign size", 80..170),
++            number(PreferenceKeys.CAR_CARD_SIZE, "Card size on the car screen", 70..150),
++            number(PreferenceKeys.CAR_BUTTON_SIZE, "Button size on the car screen", 70..150),
++            number(PreferenceKeys.CAR_TEXT_SIZE, "Text size on the car screen", 70..200),
++            number(PreferenceKeys.CAR_ARROW_SIZE, "Navigation arrow size", 30..180),
++            number(PreferenceKeys.CAR_ROAD_NAME_SIZE, "Road name size on the car screen", 70..200),
++        )
++        val byKey: Map<String, TripSetting> = all.associateBy { it.key }
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+index dce5cc63..7e447fae 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+@@ -438,6 +438,7 @@ class CarNavSession : Session() {
+         // back in the car: the "Your car" spot on the phone isn't needed any more
+         try { prefs.put(PreferenceKeys.PARKED_SPOT, "") } catch (e: Exception) { }
+         holder.map = map; holder.engine = engine
++        engine.onCarTheme = { applyTheme() }
+         surface.engine = engine
+         // the weather's light, and (Reddit) the rain and snow falling and the haze to the horizon, which were only ever put on the
+         // phone's map: each call does nothing unless the weather has changed
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+index d4e7e398..b86ad658 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+@@ -223,6 +223,7 @@ private fun SettingsBody(prefs: Prefs, engine: NavEngine, onClose: () -> Unit) {
+                     }
+                 }
+             } else {
++            if (narrowS) TripSettingsGroup(engine)
+             // GitHub edition: a small banner about the coming Google Play version; tapping it opens the testers invitation
+             if (BuildConfig.STORE != "play") PlayBanner(c) { playInvite = true }
+             if (com.headunit.launcher.Plus.offered) PlusBanner { plusOpen = true }
+@@ -327,6 +328,7 @@ private fun SettingsBody(prefs: Prefs, engine: NavEngine, onClose: () -> Unit) {
+                 if (!narrowS) Text(sections[cat].title, color = c.text, fontSize = 28.sp, fontWeight = FontWeight.Bold, modifier = Modifier.padding(start = 6.dp, top = 6.dp))
+                 Text(sections[cat].sub, color = c.sub, fontSize = 13.sp, modifier = Modifier.padding(start = 6.dp, top = if (narrowS) 2.dp else 0.dp, bottom = 16.dp))
+                 Column(Modifier.widthIn(max = 820.dp)) {
++                    if (!narrowS) TripSettingsGroup(engine)
+                     when (cat) {
+                         0 -> MapStyleSection(prefs, engine)
+                         1 -> LightSection(prefs)
+@@ -366,6 +368,19 @@ private fun SettingsBody(prefs: Prefs, engine: NavEngine, onClose: () -> Unit) {
+     }
+ }
+ 
++/** What this trip has of its own (from the link that started it, or picked on the route), each with a way back to the saved setting. */
++@Composable
++private fun TripSettingsGroup(engine: NavEngine) {
++    val trip = com.headunit.launcher.RouteSync.trip ?: return
++    SGroup(L.t("This trip only"), footer = L.t("Your saved settings come back when the trip ends")) {
++        for ((key, value) in trip.values) {
++            val shown = when (value) { "true" -> L.t("On"); "false" -> L.t("Off"); "" -> L.t("Automatic"); else -> value }
++            SItem(L.t(com.headunit.launcher.TripSetting.byKey[key]?.title ?: key), shown) { SButton(L.t("Reset")) { engine.changeTrip(mapOf(key to null)) } }
++        }
++        if (trip.values.size > 1) SItem(L.t("All of them")) { SButton(L.t("Reset")) { engine.changeTrip(trip.values.mapValues { null }) } }
++    }
++}
++
+ // ------------------------------------------------------------------ Map look
+ 
+ @Composable
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index f3d5c91b..19b0b5ff 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -44,11 +44,33 @@ class ExternalLinksTest {
+         assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=navigation")!!.startNow)
+     }
+ 
++    private val bigBen = "geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation"
++
+     @Test fun keepsOneTripOffMotorways() {
+-        assertTrue(ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation&avoid=motorways")!!.noMotorways)
+-        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&intent=start_navigation")!!.noMotorways)
+-        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&intent=start_navigation")!!.noMotorways)
+-        assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways")!!.noMotorways)
++        assertEquals(mapOf("avoid_motorway" to "true"), ExternalLinks.parse("$bigBen&avoid=motorways")!!.settings)
++        assertEquals(mapOf("avoid_motorway" to "true"), ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&intent=start_navigation")!!.settings)
++        assertEquals(mapOf("avoid_motorway" to "true", "avoid_toll" to "true", "avoid_ferry" to "false"),
++            ExternalLinks.parse("$bigBen&avoid=motorways,tolls,-ferries")!!.settings)
++        assertTrue(ExternalLinks.parse(bigBen)!!.settings.isEmpty())
++        assertTrue(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways&set=traffic:off")!!.settings.isEmpty())
++    }
++
++    @Test fun setsAnythingForOneTrip() {
++        val t = ExternalLinks.parse("$bigBen&set=soundmode:1,voicename:recorded%3Anederlands+man,routecolour:e91e8c")!!
++        assertEquals(mapOf("soundmode" to "1", "voicename" to "recorded:nederlands man", "routecolour" to "#E91E8C"), t.settings)
++        assertTrue(t.refused.isEmpty())
++        val bad = ExternalLinks.parse("$bigBen&set=apikey:x,soundmode:7,traffic:off")!!
++        assertTrue(bad.startNow)
++        assertEquals(mapOf("traffic" to "false"), bad.settings)
++        assertEquals(listOf("apikey:x", "soundmode:7"), bad.refused)
++    }
++
++    @Test fun changesTheTripUnderWay() {
++        val t = ExternalLinks.parse("geo:0,0?intent=change_trip&avoid=-motorways&set=soundmode:default")!!
++        assertTrue(t.change)
++        assertFalse(t.startNow)
++        assertNull(t.pos)
++        assertEquals(mapOf("avoid_motorway" to "false", "soundmode" to null), t.settings)
+     }
+ 
+     @Test fun stopsTheTrip() {
+diff --git a/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt b/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
+deleted file mode 100644
+index b723eacc..00000000
+--- a/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
++++ /dev/null
+@@ -1,40 +0,0 @@
+-package com.headunit.launcher
+-
+-import org.junit.Assert.assertEquals
+-import org.junit.Assert.assertFalse
+-import org.junit.Assert.assertNull
+-import org.junit.Assert.assertTrue
+-import org.junit.Test
+-
+-class TripAvoidTest {
+-    private val there = LL(52.2112, 5.9699)
+-
+-    @Test fun countsForThatDestinationOnly() {
+-        val t = TripAvoid(there, mapOf(Avoid.MOTORWAYS to true))
+-        assertTrue(t.isFor(LL(52.2121, 5.9699)))
+-        assertFalse(t.isFor(LL(52.2212, 5.9699)))
+-        try {
+-            assertNull(RouteSync.avoidFor(there))
+-            RouteSync.tripAvoid = t
+-            assertEquals(t, RouteSync.avoidFor(there))
+-            assertNull(RouteSync.avoidFor(LL(52.2212, 5.9699)))
+-        } finally { RouteSync.tripAvoid = null }
+-    }
+-
+-    @Test fun aChoiceIsKeptOnlyWhileItDiffersFromTheSettings() {
+-        val on = TripAvoid.with(null, there, Avoid.MOTORWAYS, on = true, usual = false)
+-        assertEquals(mapOf(Avoid.MOTORWAYS to true), on?.choice)
+-        val both = TripAvoid.with(on, there, Avoid.TOLLS, on = false, usual = true)
+-        assertEquals(mapOf(Avoid.MOTORWAYS to true, Avoid.TOLLS to false), both?.choice)
+-        assertEquals(mapOf(Avoid.TOLLS to false), TripAvoid.with(both, there, Avoid.MOTORWAYS, on = false, usual = false)?.choice)
+-        assertNull(TripAvoid.with(on, there, Avoid.MOTORWAYS, on = false, usual = false))
+-    }
+-
+-    @Test fun survivesARestart() {
+-        val t = TripAvoid(there, mapOf(Avoid.MOTORWAYS to true, Avoid.TOLLS to false))
+-        assertEquals("motorways,-tolls", t.save())
+-        assertEquals(t, TripAvoid.load(there, t.save()))
+-        assertNull(TripAvoid.load(there, ""))
+-        assertNull(TripAvoid.load(there, "something"))
+-    }
+-}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/TripSettingsTest.kt b/app/src/test/kotlin/com/headunit/launcher/TripSettingsTest.kt
+new file mode 100644
+index 00000000..f575030d
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/TripSettingsTest.kt
+@@ -0,0 +1,106 @@
++package com.headunit.launcher
++
++import android.content.Context
++import android.content.ContextWrapper
++import android.content.SharedPreferences
++import org.junit.After
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class TripSettingsTest {
++    private val there = LL(52.2112, 5.9699)
++    private val motorway = PreferenceKeys.AVOID_MOTORWAY
++    private val toll = PreferenceKeys.AVOID_TOLL
++
++    @After fun noTrip() { RouteSync.trip = null }
++
++    @Test fun countsForThatDestinationOnly() {
++        val t = TripSettings(there, mapOf(motorway to "true"))
++        assertTrue(t.isFor(LL(52.2121, 5.9699)))
++        assertFalse(t.isFor(LL(52.2212, 5.9699)))
++        assertNull(RouteSync.tripFor(there))
++        RouteSync.trip = t
++        assertEquals(t, RouteSync.tripFor(there))
++        assertNull(RouteSync.tripFor(LL(52.2212, 5.9699)))
++    }
++
++    @Test fun aChoiceIsKeptOnlyWhileItDiffersFromTheSettings() {
++        val on = TripSettings.with(null, there, Avoid.MOTORWAYS, on = true, usual = false)
++        assertEquals(mapOf(motorway to "true"), on?.values)
++        val both = TripSettings.with(on, there, Avoid.TOLLS, on = false, usual = true)
++        assertEquals(mapOf(motorway to "true", toll to "false"), both?.values)
++        assertEquals(mapOf(toll to "false"), TripSettings.with(both, there, Avoid.MOTORWAYS, on = false, usual = false)?.values)
++        assertNull(TripSettings.with(on, there, Avoid.MOTORWAYS, on = false, usual = false))
++    }
++
++    @Test fun survivesARestart() {
++        val t = TripSettings(there, mapOf(motorway to "true", "voicename" to "recorded:nederlands man", "rail_hidden" to "compass,report", "mapfont" to "Open Sans"))
++        assertEquals(t, TripSettings.load(there, t.save()))
++        assertEquals(mapOf(motorway to "true", toll to "false"), TripSettings.load(there, "", "motorways,-tolls")?.values)
++        assertNull(TripSettings.load(there, ""))
++        assertNull(TripSettings.load(there, "something"))
++    }
++
++    @Test fun automaticChoicesSurviveARestartToo() {
++        for (asked in listOf("voicename:auto", "mapfont:auto", "mapstyle:auto", "avoid_toll_cc:none")) {
++            val t = TripSettings.change(null, there, TripSettings.read(null, asked).asked)
++            assertEquals(asked, t, t?.let { TripSettings.load(there, it.save()) })
++        }
++    }
++
++    @Test fun takesOnlyWhatASettingAllows() {
++        fun one(s: String) = TripSettings.read(null, s).asked.values.singleOrNull()
++        assertEquals("true", one("traffic:on"))
++        assertEquals("65", one("tiltcar:65"))
++        assertEquals("0", one("tiltcar:0"))
++        assertNull(one("tiltcar:20"))
++        assertEquals("FR,IT", one("avoid_toll_cc:fr/it"))
++        assertNull(one("avoid_toll_cc:fr/xx"))
++        assertEquals("21:30", one("nightfrom:21:30"))
++        assertNull(one("nightfrom:25:00"))
++        assertEquals(listOf("traffic", "traffic:", "nonsense:1"), TripSettings.read(null, "traffic,traffic:,nonsense:1").refused)
++    }
++
++    @Test fun neverKeysPlacesOrBackups() {
++        assertEquals(TripSetting.all.size, TripSetting.byKey.size)
++        for (k in listOf(PreferenceKeys.API_KEY, PreferenceKeys.MAPBOX_TOKEN, PreferenceKeys.GOOGLE_API_KEY, PreferenceKeys.METOFFICE_KEY, PreferenceKeys.TANKERKOENIG_KEY,
++            PreferenceKeys.PLACE_HOME, PreferenceKeys.PLACES_FAVOURITES, PreferenceKeys.AUTO_BACKUP_DIR, PreferenceKeys.BACKUP_KEYS, PreferenceKeys.LINK_CODE,
++            PreferenceKeys.SHARED_SEND, PreferenceKeys.SHARED_INSTALL, PreferenceKeys.RESUME, PreferenceKeys.SETUP_DONE)) assertNull(k, TripSetting.byKey[k])
++    }
++
++    @Test fun theSavedSettingsAreNeverTouched() {
++        val files = HashMap<String, HashMap<String, Any?>>()
++        val prefs = Prefs(FakeContext(files))
++        prefs.put("traffic", true)
++        val saved = files.mapValues { HashMap(it.value) }
++        RouteSync.trip = TripSettings(there, mapOf("traffic" to "false", "soundmode" to "2"))
++        assertFalse(prefs.b("traffic", true))
++        assertTrue(prefs.saved("traffic", false))
++        assertEquals(2, prefs.i("soundmode", 0))
++        assertEquals(saved, files)
++        // picked by hand during the trip, even as what was saved already: that counts
++        prefs.put("traffic", true)
++        assertTrue(prefs.b("traffic", false))
++        assertEquals(mapOf("soundmode" to "2"), RouteSync.trip?.values)
++        assertEquals(saved, files)
++        RouteSync.trip = null
++        assertEquals(0, prefs.i("soundmode", 0))
++        assertEquals(saved, files)
++    }
++}
++
++/** Just enough of a phone to keep settings in [files]. */
++private class FakeContext(val files: HashMap<String, HashMap<String, Any?>>) : ContextWrapper(null) {
++    override fun getApplicationContext(): Context = this
++    override fun getSharedPreferences(name: String, mode: Int): SharedPreferences {
++        val m = files.getOrPut(name) { HashMap() }
++        fun <T> make(c: Class<T>, call: (String, Array<Any?>, Any) -> Any?): T = c.cast(java.lang.reflect.Proxy.newProxyInstance(c.classLoader, arrayOf(c)) { p, f, a -> call(f.name, a ?: emptyArray(), p) })!!
++        val edit = make(SharedPreferences.Editor::class.java) { f, a, p ->
++            when (f) { "putString" -> { m[a[0] as String] = a[1]; p }; "remove" -> { m.remove(a[0]); p }; "commit" -> true; "apply" -> null; else -> error(f) }
++        }
++        return make(SharedPreferences::class.java) { f, a, _ -> when (f) { "getAll" -> HashMap(m); "contains" -> a[0] in m; "edit" -> edit; "getInt" -> a[1]; "getBoolean" -> a[1]; "getString" -> a[1]; else -> error(f) } }
++    }
++}
+-- 
+2.56.1
+

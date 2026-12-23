@@ -11,3 +11,29 @@ patches:
     why: Home Assistant voice has to start and stop navigation on the motorcycle hands-free; upstream links only open the route choice.
   - file: 0002-plan-routes-for-a-motorcycle.patch
     why: Upstream plans every route as a car or a lorry; the user rides a motorcycle and wants to say per trip to avoid motorways.
+  - file: 0003-work-without-a-mapbox-token.patch
+    why: The user has no Mapbox token and TomTom refuses its own map for their key, which left the map black and asked for a Mapbox key at every start.
+  - file: 0004-give-the-development-app-its-own-icon.patch
+    why: The development app sits beside the released one on the phone and the car screen, and with the same icon the user couldn't tell them apart. Debug builds only.
+  - file: 0005-draw-tomtom-s-routes-on-the-map-s-own-ro.patch
+    why: TomTom's directions follow its older map, so the route line lay beside the road on the OpenStreetMap map, most visibly on roundabouts.
+  - file: 0006-choose-the-voice-for-directions-in-the-a.patch
+    why: The user dislikes the phone's standard voice and wants to pick another one for navigation only.
+  - file: 0007-say-directions-with-recordings-that-come.patch
+    why: The user finds the phone's own voices dated and approved calm voices, a man and a woman in Dutch and in English, recorded once beforehand so that directions cost nothing and work offline.
+  - file: 0008-only-avoid-a-closed-road-that-the-route.patch
+    why: A closed side street that only touches the route made the app say "road closed" and plan another route, often right after the start.
+  - file: 0009-find-a-contact-s-address-by-name-in-the.patch
+    why: The user wants to navigate to people by name, and upstream's search only knows places and addresses.
+  - file: 0010-choose-what-to-avoid-for-one-trip.patch
+    why: The user wants to choose for a single trip whether to avoid motorways, tolls and ferries, also on the way, without changing the settings for every trip.
+  - file: 0011-change-almost-any-setting-for-one-trip.patch
+    why: Home Assistant should be able to change settings for a single trip, without changing the saved ones and having to put them back afterwards.
+  - file: 0012-start-a-trip-with-stops-from-a-link.patch
+    why: Home Assistant voice has to start routes with stops, and upstream's links only take one destination.
+  - file: 0013-draw-other-routes-only-on-roads-of-their.patch
+    why: On a trip with stops the other routes were drawn over roads they share with yours, each on a slightly different line, which left loose ends all over a roundabout.
+  - file: 0014-draw-the-route-after-the-next-stop-faint.patch
+    why: On a trip with stops the whole route was drawn equally bright, so where it passes the same place twice the user couldn't see which way to go now.
+  - file: 0015-don-t-start-a-trip-from-a-rough-position.patch
+    why: When Android Auto connected, the GPS started again with a position hundreds of metres out, and the trip began in another street.

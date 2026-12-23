@@ -1,0 +1,114 @@
+From 49e397db2026a692f4f1d31a63762350992170ad Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 12:01:37 +0100
+Subject: [PATCH] feat: give the development app its own icon
+
+Orange with the word DEV, on the phone and the car screen, so it can't be
+taken for the released app. Debug builds only.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ app/src/debug/res/drawable/ic_dev_background.xml          | 6 ++++++
+ app/src/debug/res/drawable/ic_dev_band.xml                | 8 ++++++++
+ app/src/debug/res/drawable/ic_dev_band_monochrome.xml     | 7 +++++++
+ app/src/debug/res/drawable/ic_dev_foreground.xml          | 5 +++++
+ app/src/debug/res/drawable/ic_dev_monochrome.xml          | 5 +++++
+ app/src/debug/res/mipmap-anydpi-v26/ic_launcher.xml       | 6 ++++++
+ app/src/debug/res/mipmap-anydpi-v26/ic_launcher_round.xml | 6 ++++++
+ 7 files changed, 43 insertions(+)
+ create mode 100644 app/src/debug/res/drawable/ic_dev_background.xml
+ create mode 100644 app/src/debug/res/drawable/ic_dev_band.xml
+ create mode 100644 app/src/debug/res/drawable/ic_dev_band_monochrome.xml
+ create mode 100644 app/src/debug/res/drawable/ic_dev_foreground.xml
+ create mode 100644 app/src/debug/res/drawable/ic_dev_monochrome.xml
+ create mode 100644 app/src/debug/res/mipmap-anydpi-v26/ic_launcher.xml
+ create mode 100644 app/src/debug/res/mipmap-anydpi-v26/ic_launcher_round.xml
+
+diff --git a/app/src/debug/res/drawable/ic_dev_background.xml b/app/src/debug/res/drawable/ic_dev_background.xml
+new file mode 100644
+index 00000000..d6b78749
+--- /dev/null
++++ b/app/src/debug/res/drawable/ic_dev_background.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Development build: plain orange, where the released app has a map -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
++    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z" android:fillColor="#FFF26A00" />
++</vector>
+diff --git a/app/src/debug/res/drawable/ic_dev_band.xml b/app/src/debug/res/drawable/ic_dev_band.xml
+new file mode 100644
+index 00000000..304d489d
+--- /dev/null
++++ b/app/src/debug/res/drawable/ic_dev_band.xml
+@@ -0,0 +1,8 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The word DEV on a dark band along the bottom -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
++    <path android:pathData="M0,67 L108,67 L108,108 L0,108 Z" android:fillColor="#FF1B1B1B" />
++    <path android:pathData="M41,70.5 L41,79.5 L43.5,79.5 A4.5,4.5 0 0,0 43.5,70.5 Z M58,70.5 L51.5,70.5 L51.5,79.5 L58,79.5 M51.5,75 L57,75 M61,70.5 L64.5,79.5 L68,70.5" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4"
++        android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" />
++</vector>
+diff --git a/app/src/debug/res/drawable/ic_dev_band_monochrome.xml b/app/src/debug/res/drawable/ic_dev_band_monochrome.xml
+new file mode 100644
+index 00000000..c4c12b89
+--- /dev/null
++++ b/app/src/debug/res/drawable/ic_dev_band_monochrome.xml
+@@ -0,0 +1,7 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- The word DEV, for themed icons -->
++<vector xmlns:android="http://schemas.android.com/apk/res/android"
++    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
++    <path android:pathData="M41,70.5 L41,79.5 L43.5,79.5 A4.5,4.5 0 0,0 43.5,70.5 Z M58,70.5 L51.5,70.5 L51.5,79.5 L58,79.5 M51.5,75 L57,75 M61,70.5 L64.5,79.5 L68,70.5" android:strokeColor="#FFFFFFFF" android:strokeWidth="2.4"
++        android:strokeLineCap="round" android:strokeLineJoin="round" android:fillColor="#00000000" />
++</vector>
+diff --git a/app/src/debug/res/drawable/ic_dev_foreground.xml b/app/src/debug/res/drawable/ic_dev_foreground.xml
+new file mode 100644
+index 00000000..de8b8b6b
+--- /dev/null
++++ b/app/src/debug/res/drawable/ic_dev_foreground.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_launcher_foreground" android:left="9dp" android:right="9dp" android:bottom="18dp" />
++    <item android:drawable="@drawable/ic_dev_band" />
++</layer-list>
+diff --git a/app/src/debug/res/drawable/ic_dev_monochrome.xml b/app/src/debug/res/drawable/ic_dev_monochrome.xml
+new file mode 100644
+index 00000000..219dc26b
+--- /dev/null
++++ b/app/src/debug/res/drawable/ic_dev_monochrome.xml
+@@ -0,0 +1,5 @@
++<?xml version="1.0" encoding="utf-8"?>
++<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
++    <item android:drawable="@drawable/ic_launcher_monochrome" android:left="9dp" android:right="9dp" android:bottom="18dp" />
++    <item android:drawable="@drawable/ic_dev_band_monochrome" />
++</layer-list>
+diff --git a/app/src/debug/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/debug/res/mipmap-anydpi-v26/ic_launcher.xml
+new file mode 100644
+index 00000000..382e467e
+--- /dev/null
++++ b/app/src/debug/res/mipmap-anydpi-v26/ic_launcher.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_dev_background" />
++    <foreground android:drawable="@drawable/ic_dev_foreground" />
++    <monochrome android:drawable="@drawable/ic_dev_monochrome" />
++</adaptive-icon>
+diff --git a/app/src/debug/res/mipmap-anydpi-v26/ic_launcher_round.xml b/app/src/debug/res/mipmap-anydpi-v26/ic_launcher_round.xml
+new file mode 100644
+index 00000000..382e467e
+--- /dev/null
++++ b/app/src/debug/res/mipmap-anydpi-v26/ic_launcher_round.xml
+@@ -0,0 +1,6 @@
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@drawable/ic_dev_background" />
++    <foreground android:drawable="@drawable/ic_dev_foreground" />
++    <monochrome android:drawable="@drawable/ic_dev_monochrome" />
++</adaptive-icon>
+-- 
+2.56.1
+

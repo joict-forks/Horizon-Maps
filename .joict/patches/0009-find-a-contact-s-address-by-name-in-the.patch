@@ -1,0 +1,328 @@
+From 7232aed44d9eaa421d9f7b1dad8b465680f4b05b Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 14:37:32 +0100
+Subject: [PATCH] feat: find a contact's address by name in the search bar
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ PRIVACY.md                                    |  1 +
+ app/src/main/AndroidManifest.xml              |  2 +
+ .../com/headunit/launcher/ContactSearch.kt    | 62 +++++++++++++++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 50 +++++++++++----
+ .../kotlin/com/headunit/launcher/Prefs.kt     |  2 +
+ .../com/headunit/launcher/ui/ImmersiveNav.kt  | 11 ++++
+ .../headunit/launcher/ui/SettingsScreen.kt    |  6 ++
+ .../headunit/launcher/ContactSearchTest.kt    | 53 ++++++++++++++++
+ 8 files changed, 176 insertions(+), 11 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/ContactSearch.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/ContactSearchTest.kt
+
+diff --git a/PRIVACY.md b/PRIVACY.md
+index 2d53ad05..4afd4134 100644
+--- a/PRIVACY.md
++++ b/PRIVACY.md
+@@ -34,6 +34,7 @@ To work, the app sends requests to these services. A request contains only what
+ ## Optional features
+ 
+ - **Voice search:** when you tap the microphone, your speech is turned into text by your device's speech recognition service (usually Google's). The app receives only the text.
++- **Contacts:** if you allow it, the search bar finds contacts by name. Names are matched on your device. To put a matching contact on the map, their address is sent to the search service, as are the words you type.
+ - **Send to car:** if you pair your phone with a head unit, places you send travel through ntfy.sh, a free message relay. They are scrambled with your pairing code, so only your paired devices can read them.
+ - **Now playing:** if you give the app notification access, it reads the song title and artist from your music app's notification to show them on the map. This stays on your device.
+ - **Sharing your ETA:** when you choose to share, the app hands a message to the app you pick. Nothing is sent unless you do this.
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 2d9ab743..6fbe0a30 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -18,6 +18,8 @@
+     <uses-permission android:name="androidx.car.app.ACCESS_SURFACE" />
+     <!-- Android Auto: voice search from the app's own microphone button (asked for the first time it's used) -->
+     <uses-permission android:name="android.permission.RECORD_AUDIO" />
++    <!-- finding a contact's address by name in the search bar (asked for the first time it's used) -->
++    <uses-permission android:name="android.permission.READ_CONTACTS" />
+     <uses-permission android:name="com.google.android.gms.permission.CAR_SPEED" />
+     <uses-permission android:name="com.google.android.gms.permission.CAR_FUEL" />
+     <uses-feature android:name="android.hardware.microphone" android:required="false" />
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ContactSearch.kt b/app/src/main/kotlin/com/headunit/launcher/ContactSearch.kt
+new file mode 100644
+index 00000000..5366d71b
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/ContactSearch.kt
+@@ -0,0 +1,62 @@
++package com.headunit.launcher
++
++import android.Manifest
++import android.content.Context
++import android.content.pm.PackageManager
++import android.provider.ContactsContract.CommonDataKinds.StructuredPostal
++
++/** The phone's contacts that have an address, so a name typed in the search bar finds where they live. Read on the device, never stored. */
++object ContactSearch {
++    data class Contact(val name: String, val address: String)
++
++    /** Each match is one address to look up online, so a short, common name doesn't cost a dozen lookups. */
++    const val MAX = 4
++
++    fun allowed(ctx: Context): Boolean = ctx.checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
++
++    /** Contacts with an address whose name matches [q], best first. Empty without the permission. Not for the main thread. */
++    fun find(ctx: Context, q: String): List<Contact> {
++        if (words(q).isEmpty() || !allowed(ctx)) return emptyList()
++        val all = ArrayList<Contact>()
++        try {
++            ctx.contentResolver.query(StructuredPostal.CONTENT_URI, arrayOf(StructuredPostal.DISPLAY_NAME, StructuredPostal.FORMATTED_ADDRESS), null, null, null)?.use {
++                while (it.moveToNext()) all += Contact(it.getString(0) ?: continue, oneLine(it.getString(1) ?: continue))
++            }
++        } catch (e: Exception) { return emptyList() }
++        return match(all, q)
++    }
++
++    /** Every word of [q] has to start a word of the name, in any order: "jan ja" and "jansen" both find Jan Jansen. */
++    fun match(all: List<Contact>, q: String): List<Contact> {
++        val want = words(q)
++        if (want.isEmpty()) return emptyList()
++        return all.filter { c -> c.address.isNotBlank() && words(c.name).let { have -> want.all { w -> have.any { it.startsWith(w) } } } }
++            .distinctBy { words(it.name) to words(it.address) }
++            .sortedWith(compareBy({ !isName(it.name, q) }, { !startsName(it.name, q) }, { it.name.lowercase() }))
++            .take(MAX)
++    }
++
++    /**
++     * Puts the contacts [people] into the search results [rest]. As you type, a name that starts with [q] goes on top. Otherwise the
++     * first result may be driven to without another tap (voice, the car, a link), so only a contact's whole name goes before it:
++     * "Paris" stays the city when you also know a Paris Jansen.
++     */
++    fun merge(q: String, typed: Boolean, people: List<Place>, rest: List<Place>): List<Place> {
++        val (top, others) = people.partition { if (typed) startsName(it.name, q) else isName(it.name, q) }
++        // (a contact driven to before is among the recent places too: listed once)
++        val places = rest.filter { r -> people.none { it.name == r.name && Geo.dist(it.pos, r.pos) < 30.0 } }
++        return top + places.take(1) + others + places.drop(1)
++    }
++
++    /** Contacts keep an address on several lines. */
++    fun oneLine(address: String): String = address.lines().map { it.trim().trimEnd(',') }.filter { it.isNotEmpty() }.joinToString(", ")
++
++    private fun isName(name: String, q: String) = words(name) == words(q)
++    private fun startsName(name: String, q: String) = words(name).joinToString(" ").startsWith(words(q).joinToString(" "))
++
++    /** Lower case, without accents or punctuation. */
++    private fun words(s: String): List<String> = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD)
++        .replace(MARKS, "").lowercase().split(NOT_WORD).filter { it.isNotEmpty() }
++    private val MARKS = Regex("\\p{M}+")
++    private val NOT_WORD = Regex("[^\\p{L}\\p{N}]+")
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index fec926b9..766ec7fd 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -2872,25 +2872,28 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val near = fix?.pos ?: map.center()
+         searchJob?.cancel()
+         searchJob = scope.launch {
++            // contacts whose name matches: part of every list shown, so the first one already has them
++            val people = async { contactPlaces(q, near) }
++            suspend fun show(list: List<Place>) { results = ContactSearch.merge(q, typed, people.await(), list) }
+             // with signal it always searches online (TomTom, Mapbox, or OpenStreetMap with neither); with none, the downloaded names
+             if (!online()) {
+                 val local = offlineMatches(q, near)
+-                results = local
+-                if (local.isEmpty()) toast(L.t(if (OfflinePlaces.installed(ctx) || OfflineRouter.hasPlaces(ctx) || OfflineRouter.hasAddresses(ctx)) "No signal, and nothing saved or downloaded matches" else "No signal. Download the offline pack or place names in Settings > Offline maps to search with no signal"), 4500)
++                show(local)
++                if (results.isEmpty()) toast(L.t(if (OfflinePlaces.installed(ctx) || OfflineRouter.hasPlaces(ctx) || OfflineRouter.hasAddresses(ctx)) "No signal, and nothing saved or downloaded matches" else "No signal. Download the offline pack or place names in Settings > Offline maps to search with no signal"), 4500)
+                 if (NetHealth.clockLooksWrong()) toast(L.t("The head unit's date and time look wrong. Set them right in its settings: until then, maps, search and routes can't connect even with signal."), 8000)
+                 else toast(L.t("No signal: showing saved places and offline towns"), 3000)
+                 return@launch
+             }
+             if (osmOnly) {
+                 val local = offlineMatches(q, near)
+-                if (local.size >= (if (typed) 3 else 5)) { results = postcodeFirst(postcodeJob(q), rankResults(q, near, emptyList(), local)); return@launch }
+-                if (local.isNotEmpty()) results = rankResults(q, near, emptyList(), local)
++                if (local.size >= (if (typed) 3 else 5)) { show(postcodeFirst(postcodeJob(q), rankResults(q, near, emptyList(), local))); return@launch }
++                if (local.isNotEmpty()) show(rankResults(q, near, emptyList(), local))
+                 val pcJob = postcodeJob(q)
+                 val net = widenSearch(try { withContext(Dispatchers.IO) { netGeocode(countryCode(), q, near, typed, gen) } } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }, q, near, typed, gen)
+                 val merged = postcodeFirst(pcJob, rankResults(q, near, net ?: emptyList(), local))
+-                results = merged
++                show(merged)
+                 prefetchStreets(merged)
+-                if (merged.isEmpty() && !typed) toast(if (net == null) L.t("Search failed: weak or no signal") else L.t("No matches. Try adding a town or postcode."), 3500)
++                if (results.isEmpty() && !typed) toast(if (net == null) L.t("Search failed: weak or no signal") else L.t("No matches. Try adding a town or postcode."), 3500)
+                 return@launch
+             }
+             // the online search and the saved / downloaded places run at the same time, and their results are merged
+@@ -2899,23 +2902,42 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             val first = try { withContext(Dispatchers.IO) { netGeocode(countryCode(), q, near, gen = gen) } } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
+             // (the first answer is shown at once when the search is about to be asked again everywhere: that second round used to
+             // hold the whole list back, on a voice search in Taiwan it took over five seconds, #584)
+-            if (first != null && first.isNotEmpty() && widenWanted(first, q, typed)) results = rankResults(q, near, first, emptyList())
++            if (first != null && first.isNotEmpty() && widenWanted(first, q, typed)) show(rankResults(q, near, first, emptyList()))
+             val net = widenSearch(first, q, near, typed, gen)
+             // the online results are shown straight away if the downloaded lists are still being searched; those are merged in after
+             var local = kotlinx.coroutines.withTimeoutOrNull(500L) { localJob.await() }
+             if (local == null) {
+                 val first = rankResults(q, near, net ?: emptyList(), emptyList())
+-                if (first.isNotEmpty()) results = first
++                if (first.isNotEmpty()) show(first)
+                 local = localJob.await()
+             }
+             val merged = postcodeFirst(pcJob, rankResults(q, near, net ?: emptyList(), local))
+-            results = merged
++            show(merged)
+             prefetchStreets(merged)
+-            if (merged.isEmpty()) toast(if (net == null) L.t("Search failed: weak or no signal") else L.t("No matches. Try adding a town or postcode."), 3500)
++            if (results.isEmpty()) toast(if (net == null) L.t("Search failed: weak or no signal") else L.t("No matches. Try adding a town or postcode."), 3500)
+             else if (net == null) toast(L.t("Weak signal: showing saved places and offline towns"), 3500)
+         }
+     }
+ 
++    /** Addresses of contacts already looked up, so typing on doesn't ask for them again. */
++    private val contactSpots = java.util.concurrent.ConcurrentHashMap<String, Place>()
++
++    /**
++     * Contacts whose name matches [q], at their address. Contacts only have the address as text, so it's looked up with the usual
++     * search. Without a signal, only the ones looked up before.
++     */
++    private suspend fun contactPlaces(q: String, near: LL?): List<Place> = withContext(Dispatchers.IO) {
++        val found = ContactSearch.find(ctx, q)
++        if (found.isEmpty()) return@withContext emptyList()
++        val net = online()
++        val spots = found.map { c -> async {
++            contactSpots[c.address] ?: if (!net) null else try {
++                netGeocode("", c.address, near).firstOrNull()?.also { contactSpots[c.address] = it }
++            } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++        } }
++        found.mapIndexedNotNull { i, c -> spots[i].await()?.let { Place(c.name, c.address, it.pos, onStreet = it.onStreet) } }
++    }
++
+     /**
+      * Search is limited to the country you're in (Settings › Search country). When that finds nothing (or only a couple of places
+      * once you've finished typing), it's asked again everywhere, so a city abroad is found without changing the setting
+@@ -2955,8 +2977,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     }
+ 
+     /** Search used by the stops editor: the same sources as the search box, returned instead of shown. */
+-    suspend fun findPlaces(q: String): List<Place> {
++    suspend fun findPlaces(q: String): List<Place> = kotlinx.coroutines.coroutineScope {
+         val near = fix?.pos ?: map.center()
++        val people = async { contactPlaces(q, near) }
++        val rest = findPlaces(q, near)
++        ContactSearch.merge(q, typed = false, people.await(), rest)
++    }
++
++    private suspend fun findPlaces(q: String, near: LL?): List<Place> {
+         if (!online()) return offlineMatches(q, near)
+         // (free search: the downloaded lists first, as in the main search)
+         if (osmOnly) {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index 7ffeba2c..c3c048dc 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -319,6 +319,8 @@ internal object PreferenceKeys {
+     const val CAR_BAR_HEIGHT = "carbarheight"
+     /** Search as you type (on), or only when you press the keyboard's search key (off). */
+     const val SEARCH_AS_TYPE = "searchastype"
++    /** The search bar has asked once to read contacts; after that only Settings asks. */
++    const val CONTACTS_ASKED = "contactsasked"
+     /** The largest Overall size (%) the car screen last seen fits without a cramped layout (written by the car, shown in the setting). */
+     const val CARSCALE_MAX = "carscale_max"
+     /** Android Auto: the search bar, Home / Work and shortcuts drawn on the map (off for rotary-knob cars that can't tap them, #222). */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index e0b8d051..cf6428f3 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -320,6 +320,17 @@ private fun MapScreen(engine: NavEngine, onSettings: () -> Unit) {
+     LaunchedEffect(q) {
+         if (q.length >= 3 && engine.prefs.b(PreferenceKeys.SEARCH_AS_TYPE, true)) { delay(700); engine.search(q, typed = true) } else if (q.isEmpty()) engine.results = emptyList()
+     }
++    // the first time the search bar is used: may it find contacts by name? (asked once; later in Settings > Keys & accounts)
++    val askContacts = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { granted ->
++        if (granted && q.length >= 3) engine.search(q, typed = true)
++    }
++    val appCtx = androidx.compose.ui.platform.LocalContext.current
++    LaunchedEffect(searchFocused) {
++        if (searchFocused && !engine.prefs.b(PreferenceKeys.CONTACTS_ASKED, false) && !com.headunit.launcher.ContactSearch.allowed(appCtx)) {
++            engine.prefs.put(PreferenceKeys.CONTACTS_ASKED, true)
++            try { askContacts.launch(android.Manifest.permission.READ_CONTACTS) } catch (_: Exception) { }
++        }
++    }
+     // text shared from another app goes into the search box
+     LaunchedEffect(engine.externalQuery) { engine.externalQuery?.let { q = it; engine.externalQuery = null } }
+     BackHandler(enabled = sheet) { sheet = false }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+index 27692128..d4e7e398 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+@@ -1787,6 +1787,12 @@ private fun KeysSection(prefs: Prefs, engine: NavEngine) {
+     SGroup(L.t("Search")) {
+         SChoice(L.t("Search results"), searchCountryOptions(engine), searchCountryValue(prefs)) { prefs.put(PreferenceKeys.COUNTRY, it) }
+         SToggle(prefs, L.t("Search as I type"), PreferenceKeys.SEARCH_AS_TYPE, true, L.t("Shows results while you type. Off waits until you press the search key on the keyboard, so you can type the whole address first"))
++        val ctx = LocalContext.current
++        var contactsOk by remember { mutableStateOf(com.headunit.launcher.ContactSearch.allowed(ctx)) }
++        val askContacts = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { contactsOk = it }
++        SItem(L.t("Find contacts by name"), if (contactsOk) L.t("Allowed") else L.t("Not allowed")) {
++            if (!contactsOk) SButton(L.t("Allow"), primary = true) { askContacts.launch(android.Manifest.permission.READ_CONTACTS) }
++        }
+         if (!engine.hasKey) SNote(L.t("For the most accurate address search, add a free TomTom key below."))
+     }
+     // Weather (shown in every edition, Plus included: the Met Office key is always your own)
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ContactSearchTest.kt b/app/src/test/kotlin/com/headunit/launcher/ContactSearchTest.kt
+new file mode 100644
+index 00000000..962cbc3e
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/ContactSearchTest.kt
+@@ -0,0 +1,53 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class ContactSearchTest {
++    private fun c(name: String, address: String = "Dorpsstraat 1, Utrecht") = ContactSearch.Contact(name, address)
++    private fun found(q: String, vararg all: ContactSearch.Contact) = ContactSearch.match(all.toList(), q).map { it.name }
++    private fun p(name: String) = Place(name, "", LL(52.0, 5.0))
++
++    @Test fun findsAContactByAnyPartOfTheName() {
++        val jan = c("Jan de Vries"); val els = c("Els Bakker")
++        for (q in listOf("jan", "JAN DE", "vries", "vries jan", "jan v")) assertEquals(q, listOf("Jan de Vries"), found(q, els, jan))
++        assertEquals(emptyList<String>(), found("ries", els, jan))
++        assertEquals(emptyList<String>(), found("jan bakker", els, jan))
++        assertEquals(emptyList<String>(), found(" - ", els, jan))
++    }
++
++    @Test fun accentsDoNotMatter() {
++        assertEquals(listOf("Zoë Müller"), found("zoe muller", c("Zoë Müller")))
++        assertEquals(listOf("Zoe Muller"), found("zoë", c("Zoe Muller")))
++    }
++
++    @Test fun theWholeNameComesFirstAndTheListIsShort() {
++        assertEquals(listOf("Jan", "Jan Bos", "Piet Jan"), found("jan", c("Piet Jan"), c("Jan Bos"), c("Jan")))
++        assertEquals(ContactSearch.MAX, found("jan", *Array(9) { c("Jan $it") }).size)
++    }
++
++    @Test fun twoAddressesAreTwoResultsAndACopyFromAnotherAccountIsNot() {
++        assertEquals(2, found("jan", c("Jan"), c("Jan", "Kerkweg 2, Zeist"), c("Jan", "Dorpsstraat 1 Utrecht")).size)
++        assertEquals(emptyList<String>(), found("jan", c("Jan", "")))
++    }
++
++    @Test fun addressOnOneLine() {
++        assertEquals("Dorpsstraat 1, 3500 AA Utrecht, Nederland", ContactSearch.oneLine("Dorpsstraat 1\n3500 AA Utrecht,\n\nNederland\n"))
++    }
++
++    @Test fun aNameBeingTypedPutsTheContactOnTop() {
++        assertEquals(listOf("Paris Jansen", "Paris", "Paris Café"),
++            ContactSearch.merge("paris", true, listOf(p("Paris Jansen")), listOf(p("Paris"), p("Paris Café"))).map { it.name })
++    }
++
++    @Test fun aContactAmongTheRecentPlacesIsListedOnce() {
++        assertEquals(listOf("Jan", "Janstraat"), ContactSearch.merge("jan", true, listOf(p("Jan")), listOf(p("Jan"), p("Janstraat"))).map { it.name })
++    }
++
++    @Test fun onlyAWholeNameGoesBeforeAPlaceThatMayBeDrivenToAtOnce() {
++        val places = listOf(p("Paris"), p("Paris Café"))
++        assertEquals(listOf("Paris", "Paris Jansen", "Paris Café"), ContactSearch.merge("paris", false, listOf(p("Paris Jansen")), places).map { it.name })
++        assertEquals("Paris Jansen", ContactSearch.merge("paris jansen", false, listOf(p("Paris Jansen")), places).first().name)
++        assertEquals(listOf("Paris Jansen"), ContactSearch.merge("paris", false, listOf(p("Paris Jansen")), emptyList()).map { it.name })
++    }
++}
+-- 
+2.56.1
+

@@ -1,0 +1,210 @@
+From e0877ec9f32b3e778124bcefe00e7d1112a3273b Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 16:58:11 +0100
+Subject: [PATCH] feat: draw the route after the next stop faint
+
+A trip that comes back along the same way showed two equal lines, with nothing to tell which one to take now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdmg7jQuHK1FNFMKyUC
+---
+ .../com/headunit/launcher/MapBinding.kt       | 27 +++++++++++++------
+ .../com/headunit/launcher/MapRouteGeometry.kt | 10 +++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 23 ++++++++++++----
+ .../headunit/launcher/MapRouteGeometryTest.kt | 12 +++++++++
+ 4 files changed, 59 insertions(+), 13 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+index d84b1301..827b269e 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+@@ -3001,6 +3001,7 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+         addS(st, GeoJsonSource.Builder("dl-live-bub").featureCollection(empty()).build())
+         addS(st, GeoJsonSource.Builder("dl-route").featureCollection(empty()).tolerance(0.1).build())
+         addS(st, GeoJsonSource.Builder("dl-flow").featureCollection(empty()).lineMetrics(true).build())
++        addS(st, GeoJsonSource.Builder("dl-later").featureCollection(empty()).tolerance(0.1).build())
+         addS(st, GeoJsonSource.Builder("dl-done").featureCollection(empty()).tolerance(0.1).build())
+         addS(st, GeoJsonSource.Builder("dl-dest").featureCollection(empty()).build())
+         addS(st, GeoJsonSource.Builder("dl-flags").featureCollection(empty()).build())
+@@ -3097,6 +3098,8 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+         addL(st, ln("dl-alts-line", "dl-alts").lineColor(prefs.s(PreferenceKeys.ALT_ROUTE_COLOUR, "#C4D9E6")).lineWidth(if (im) 8.0 else 7.0).lineOpacity(0.92), labelBelow)
+         // other ways to go while driving: grey, under the route
+         addL(st, ln("dl-live-alts-line", "dl-live-alts").lineColor(prefs.s(PreferenceKeys.ALT_ROUTE_COLOUR, "#C4D9E6")).lineWidth(routeW(0.75f)).lineOpacity(0.92), labelBelow)
++        // the route after the next stop: faint and without an edge, under the stretch you're driving now (which stays on top on a shared road)
++        addL(st, ln("dl-later-line", "dl-later").lineColor(sevColor(im, dayLook)).lineWidth(routeW(0.7f)).lineOpacity(if (dayLook) 0.4 else 0.35), labelBelow)
+         // route ribbon: a soft shadow just below the line, so it looks lifted off the road (Full 3D, Settings > Route ribbon)
+         if (ribbonOn && !lite) addL(st, ln("dl-route-shadow", "dl-route").lineColor("#000000").lineOpacity(if (dayLook) 0.22 else 0.35)
+             .lineWidth(routeW(if (im) 1.2f else 1.1f)).lineBlur(5.0).lineTranslate(listOf(0.0, 5.0))
+@@ -4045,6 +4048,8 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+ 
+     private var mainSev: IntArray? = null
+     private var mainOff = 0
++    /** The route point at the next stop: from there on the line is drawn faint. [MapRouteGeometry.NO_STOP]: all of it is bright. */
++    private var laterFrom = MapRouteGeometry.NO_STOP
+ 
+     /** Route colour: blue (a deeper blue by day, like the progress bar), amber where traffic is slow, red where it's heavy. */
+     // (the same colours as before, now blended: "sev" is 0 for clear, 1 slow and 2 heavy, and between those where one turns into the
+@@ -4076,7 +4081,7 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+             try {
+                 val st = style ?: return@post
+                 val im = theme == "immersive"; val day = !nightStyle
+-                for (id in listOf("dl-route-line", "dl-route-glow", "dl-route-xray")) if (st.styleLayerExists(id)) st.setStyleLayerProperty(id, "line-color", sevColor(im, day))
++                for (id in listOf("dl-route-line", "dl-route-glow", "dl-route-xray", "dl-later-line")) if (st.styleLayerExists(id)) st.setStyleLayerProperty(id, "line-color", sevColor(im, day))
+                 if (st.styleLayerExists("dl-route-casing")) st.setStyleLayerProperty("dl-route-casing", "line-color", Value.valueOf(
+                     if (want && customRouteCol() == null) routeCaseRich(day)
+                     else if (day) (if (ownLookMap() && hzFamily() && customRouteCol() == null) "#FFFFFF" else "#8AB6F0") else if (im) "#D4F4FF" else "#eaf2ff"))
+@@ -4360,11 +4365,16 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+ 
+     private fun setLine(pts0: List<LL>) {
+         val s = src("dl-route") ?: return
+-        val (pts, origIdx) = withShift(pts0)
++        val (all, origIdx) = withShift(pts0)
++        val split = MapRouteGeometry.laterStart(all.size, origIdx, mainOff, laterFrom)
++        val pts = all.subList(0, min(all.size, split + 1))
+         try { src("dl-flow")?.featureCollection(if (pts.size < 2) FeatureCollection.fromFeatures(ArrayList<Feature>()) else FeatureCollection.fromFeatures(arrayListOf(line(pts)))) } catch (e: Exception) { }
+-        if (pts.size < 2) { s.featureCollection(empty()); return }
+         val sev = mainSev
+         fun level(j0: Int): Int { val j = origIdx?.getOrNull(j0) ?: j0; return if (sev != null && mainOff + j in sev.indices) sev[mainOff + j] else 0 }
++        val later = ArrayList<Feature>()
++        if (split < all.size - 1) trafficRuns(all.subList(split, all.size), split, ::level, later)
++        src("dl-later")?.featureCollection(FeatureCollection.fromFeatures(later))
++        if (pts.size < 2) { s.featureCollection(empty()); return }
+         // where the turn arrow is drawn, the route line underneath is left out (cut at the exact points where the arrow starts and ends,
+         // not at the nearest route point), so none of it shows round the arrow's edges
+         // ...but only while the arrow is drawn (zoom 13 and in): zoomed further out the arrow isn't shown, and the cut left a gap
+@@ -4617,8 +4627,9 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+     }
+ 
+     // ---- data from the engine ----
+-    fun setRoute(mainPts: List<LL>, altPts: List<List<LL>>, sev: IntArray? = null) {
+-        main = mainPts; alts = altPts; mainSev = sev; mainOff = 0; pushRoute(); pushSignals()
++    /** [later]: the route point at the next stop, from where the route is drawn faint. */
++    fun setRoute(mainPts: List<LL>, altPts: List<List<LL>>, sev: IntArray? = null, later: Int = MapRouteGeometry.NO_STOP) {
++        laterFrom = later; main = mainPts; alts = altPts; mainSev = sev; mainOff = 0; pushRoute(); pushSignals()
+         if (mainPts.isEmpty()) { setAvgZones(emptyList(), emptyList()); setTunnels(emptyList()); setCrossings(emptyList()); setSpeedBumps(emptyList()); setStopSigns(emptyList()); setGiveWaySigns(emptyList()); setBoxJunctions(emptyList()) }
+         if (mainPts.size >= 2) loadSignalsAlong(mainPts) else { sigRoute = null; signalToken++; signalBusy = false; signalStage = "no route" }
+         val on = mainPts.isNotEmpty()
+@@ -5901,7 +5912,7 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+             try {
+                 val st = style ?: return@post
+                 val im = theme == "immersive"; val day = !nightStyle
+-                for (id in listOf("dl-route-line", "dl-route-glow", "dl-route-xray")) if (st.styleLayerExists(id)) st.setStyleLayerProperty(id, "line-color", sevColor(im, day))
++                for (id in listOf("dl-route-line", "dl-route-glow", "dl-route-xray", "dl-later-line")) if (st.styleLayerExists(id)) st.setStyleLayerProperty(id, "line-color", sevColor(im, day))
+                 if (st.styleLayerExists("dl-route-casing")) st.setStyleLayerProperty("dl-route-casing", "line-color", Value.valueOf(
+                     if (richRoute && customRouteCol() == null) routeCaseRich(day)
+                     else if (day) (if (ownLookMap() && hzFamily() && customRouteCol() == null) "#FFFFFF" else "#8AB6F0") else if (im) "#D4F4FF" else "#eaf2ff"))
+@@ -5937,8 +5948,8 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+         s.feature(line(pts))
+     }
+ 
+-    fun setMainOnly(mainPts: List<LL>, sev: IntArray? = null, firstSeg: Int = 0) {
+-        main = mainPts; mainSev = sev; mainOff = firstSeg; setLine(main)
++    fun setMainOnly(mainPts: List<LL>, sev: IntArray? = null, firstSeg: Int = 0, later: Int = MapRouteGeometry.NO_STOP) {
++        laterFrom = later; main = mainPts; mainSev = sev; mainOff = firstSeg; setLine(main)
+         // the lights are picked against the route: as the drawn stretch of route moves on, pick them again (they used to stay as
+         // they were for the first stretch, so lights further along never appeared)
+         pushSignals()
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt b/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
+index c5f6ee7e..9145f737 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
+@@ -5,6 +5,16 @@ import kotlin.math.hypot
+ 
+ /** Pure geometry used to splice lane guidance and turn-arrow gaps into the rendered route line. */
+ internal object MapRouteGeometry {
++    /** No stop on the way: see [laterStart]. */
++    const val NO_STOP = Int.MAX_VALUE
++
++    /**
++     * Where, in a drawn line of [size] points, the route after the next stop begins: its first point at or past route point [stop], or
++     * the last point when it doesn't get there. [orig] is the route point each drawn one stands for (null: the same), from [first] on.
++     */
++    fun laterStart(size: Int, orig: IntArray?, first: Int, stop: Int): Int =
++        if (stop == NO_STOP) size - 1 else (0 until size).firstOrNull { first + (orig?.getOrNull(it) ?: it) >= stop } ?: (size - 1)
++
+ 
+     /** Move a route-related point onto the nearby lane-shift polyline, using the existing 10 m tolerance. */
+     fun shiftPoint(point: LL, shift: List<LL>): LL {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 93952264..00bad163 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -4054,7 +4054,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // (walking or cycling chosen on the route choice: its own line shows, not the driving ones)
+         if (tripMode != "drive") { hideDriveLines(); return }
+         try { pushJams() } catch (e: Exception) { }
+-        map.setRoute(r.pts, routes.filterIndexed { i, _ -> i != active }.map { it.pts }, r.sev)
++        map.setRoute(r.pts, routes.filterIndexed { i, _ -> i != active }.map { it.pts }, r.sev, laterFrom(r, curProgress))
+         map.setStopFlags(via.map { it.pos }); map.setStopPins(via.map { it.pos to it.name })
+         map.setTunnels(r.tunnels.map { (a, b) -> slice(r, a, b) })
+         drawBends(r)
+@@ -6064,13 +6064,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // while the map follows you, only a window of the route is drawn (cheap to redraw); once you move or zoom the map yourself,
+         // the whole rest of the route is drawn, so zooming out shows all of it (it used to stop a few miles ahead)
+         val wantWhole = !following
+-        if (force || lastDraw == 0L || wantWhole != drawnWhole || abs(s.progress - lastDrawProg) > 500.0 || now - lastDraw > 30_000L) {
+-            lastDraw = now; lastDrawProg = s.progress; drawnWhole = wantWhole
++        val later = laterFrom(r, s.progress)
++        if (force || lastDraw == 0L || later != drawnLater || wantWhole != drawnWhole || abs(s.progress - lastDrawProg) > 500.0 || now - lastDraw > 30_000L) {
++            lastDraw = now; lastDrawProg = s.progress; drawnWhole = wantWhole; drawnLater = later
+             // a little behind the car (hidden under the grey trail) to well ahead: further at motorway speed, where the view reaches further
+             val ahead = if (wantWhole) r.len else if (p.speed > 25.0) 25_000.0 else 12_000.0
+             val i0 = idxAt(r, s.progress - 900.0)
+             val i1 = min(r.pts.size - 1, idxAt(r, s.progress + ahead) + 1)
+-            if (i1 > i0) map.setMainOnly(r.pts.subList(i0, i1 + 1), r.sev, i0)
++            if (i1 > i0) map.setMainOnly(r.pts.subList(i0, i1 + 1), r.sev, i0, later)
+         }
+         // off the route, the distance along it stays where you left it (until the new route comes) instead of following the nearest bit
+         val guideProg = if (onR) gProg else if (!jump && s.dist <= offLim) s.progress else if (trustProg >= 0.0) trustProg else s.progress
+@@ -7953,7 +7954,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (route !== cur || previewing || list.isEmpty()) return@launch
+             liveAlts = list
+             // the plain grey lines make way for the ones with cards
+-            map.setRoute(cur.pts, emptyList(), cur.sev)
++            map.setRoute(cur.pts, emptyList(), cur.sev, laterFrom(cur, curProgress))
+             map.setStopFlags(via.map { it.pos }); map.setStopPins(via.map { it.pos to it.name })
+             map.setTunnels(cur.tunnels.map { (a, b) -> slice(r = cur, a = a, b = b) })
+             map.setLiveAlts(list.map { it.line() }, list.map { it.bubble }, list.map { it.diffMin }, list.map { it.traffic }); syncPicked()
+@@ -7997,6 +7998,18 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         return offs
+     }
+ 
++    private var drawnLater = MapRouteGeometry.NO_STOP
++
++    /**
++     * The point of [r] at the next stop: the map draws the route after it faint, so that a road you come back along later isn't
++     * taken for the way to go now. None while choosing a route, or while the route doesn't go by that stop (it's being planned again).
++     */
++    private fun laterFrom(r: Route, progress: Double): Int {
++        if (previewing || via.isEmpty() || r.pts.size < 2) return MapRouteGeometry.NO_STOP
++        val off = stopOffsFor(r, progress).firstOrNull() ?: return MapRouteGeometry.NO_STOP
++        return if (stopNear[0] > 250.0) MapRouteGeometry.NO_STOP else idxAt(r, off)
++    }
++
+     /** The time the route takes from [p] metres along it to its end: the road with no traffic, plus the delays still ahead. */
+     private fun remainFrom(r: Route, p: Double): Double {
+         val frac = if (r.len > 0) max(0.0, r.len - p) / r.len else 0.0
+diff --git a/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt b/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
+index 6827f103..4ac44250 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
+@@ -93,4 +93,16 @@ class MapRouteGeometryTest {
+         assertEquals(route.last(), spliced.last())
+         assertTrue(indices!!.toList().zipWithNext().all { (a, b) -> b >= a })
+     }
++
++    @Test fun theRouteAfterTheNextStopStartsAtTheStop() {
++        // the whole line, and a window of it that starts at route point 100
++        assertEquals(4, MapRouteGeometry.laterStart(10, null, 0, 4))
++        assertEquals(20, MapRouteGeometry.laterStart(50, null, 100, 120))
++        // no stop, or one further on than the drawn window: all of it is the stretch to drive now
++        assertEquals(9, MapRouteGeometry.laterStart(10, null, 0, MapRouteGeometry.NO_STOP))
++        assertEquals(49, MapRouteGeometry.laterStart(50, null, 100, 400))
++        // points of the lane stretch stand for the route point they were put in at
++        assertEquals(5, MapRouteGeometry.laterStart(7, intArrayOf(0, 1, 1, 1, 2, 3, 4), 0, 3))
++        assertEquals(-1, MapRouteGeometry.laterStart(0, null, 0, MapRouteGeometry.NO_STOP))
++    }
+ }
+-- 
+2.56.1
+

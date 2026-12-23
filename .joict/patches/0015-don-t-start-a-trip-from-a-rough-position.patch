@@ -1,0 +1,417 @@
+From 67fa90165522c0733cdf64085acd73fff6f27123 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 17:58:03 +0100
+Subject: [PATCH] fix: don't start a trip from a rough position
+
+When Android Auto connects, the GPS can start again, and its first positions can be hundreds of metres out. A rough position that adds nothing to a better one from just before is left out, and a trip planned from a rough position is planned again once the GPS is sure.
+
+Standing still, indoors above all, the GPS also wanders to other streets at made-up speeds. Such a position no longer moves you: only a good one does, or really riding off (a speed well above its own error, with the phone's motion sensor not lying still). The phone and the car screen share where you stand.
+
+A slow, rough last position is no longer carried on along the route either: indoors the arrow drove off with the phone lying still.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdjmcpopbGxeh4M2qcH
+---
+ .../kotlin/com/headunit/launcher/NavEngine.kt |  33 ++++-
+ .../com/headunit/launcher/NavigationPolicy.kt |  16 +++
+ .../com/headunit/launcher/StandingStill.kt    | 121 ++++++++++++++++++
+ .../headunit/launcher/NavigationPolicyTest.kt |  19 +++
+ .../headunit/launcher/StandingStillTest.kt    |  81 ++++++++++++
+ 5 files changed, 263 insertions(+), 7 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 00bad163..fa0a7ee4 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -1641,6 +1641,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (lm != null) return
+         val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
+         lm = m
++        StandingStill.start(ctx, this)
+         try {
+             if (m.allProviders.contains(LocationManager.GPS_PROVIDER))
+                 m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, Looper.getMainLooper())
+@@ -1648,8 +1649,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 m.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 0f, this, Looper.getMainLooper())
+             // the newer of the two last positions the phone remembers (the GPS one can be from the last drive, hours ago and
+             // somewhere else: it always won, even over a network position from a minute ago)
+-            listOfNotNull(m.getLastKnownLocation(LocationManager.GPS_PROVIDER), m.getLastKnownLocation(LocationManager.NETWORK_PROVIDER))
+-                .maxByOrNull { it.elapsedRealtimeNanos }?.let { handleLocation(it, true) }
++            // (unless the newer one is only a rougher guess at the same place)
++            (StandingStill.recent() ?: listOfNotNull(m.getLastKnownLocation(LocationManager.GPS_PROVIDER), m.getLastKnownLocation(LocationManager.NETWORK_PROVIDER))
++                .sortedBy { it.elapsedRealtimeNanos }.reduceOrNull { old, new -> if (addsNothing(new, old)) old else new })?.let { handleLocation(it, true) }
+         } catch (e: SecurityException) {
+             lm = null
+             toast(L.t("Location permission is needed for navigation"))
+@@ -1661,6 +1663,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+ 
+     fun stopLocation() {
+         try { lm?.removeUpdates(this) } catch (_: Exception) {}
++        StandingStill.stop(ctx, this)
+         lm = null
+     }
+ 
+@@ -1731,7 +1734,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val usePhone = phoneGps && carFeedSlow()
+         if (usePhone) phoneGpsAt = now
+         if (isCar && now - carLocationAt < 5000L && !usePhone) return
+-        handleLocation(l, false)
++        handleLocation(StandingStill.check(l), false)
+     }
+     // Android 10 and older have no built-in versions of these: without them the app crashed as soon as GPS was switched off or on
+     override fun onProviderDisabled(provider: String) {}
+@@ -1748,11 +1751,22 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (walk != null && !isCar) try { walkTick(LL(l.latitude, l.longitude)) } catch (e: Exception) { }
+     }
+ 
++    /** The last position that was used. */
++    private var lastUsed: Location? = null
++    /** The trip was planned from a rough position: planned again, once, when the GPS is sure, even standing still. */
++    private var startedRough = false
++
++    private fun addsNothing(l: Location, last: Location): Boolean = l.hasAccuracy() && last.hasAccuracy() && NavigationPolicy.roughFixAddsNothing(
++        l.accuracy.toDouble(), last.accuracy.toDouble(), (l.elapsedRealtimeNanos - last.elapsedRealtimeNanos) / 1_000_000L,
++        Geo.dist(LL(last.latitude, last.longitude), LL(l.latitude, l.longitude)),
++        maxOf(if (l.hasSpeed()) l.speed.toDouble() else 0.0, if (last.hasSpeed()) last.speed.toDouble() else 0.0, carSpeedMs ?: 0.0))
++
+     private fun handleLocationInner(l: Location, first: Boolean) {
+         // a spot chosen with "Start from here" stands in for you until you're really on the move
+         if (startFrom != null && simMode == 0) {
+             if (l.hasSpeed() && l.speed > 4f) startFrom = null else return
+         }
++        if (lastUsed?.let { addsNothing(l, it) } == true) return
+         run {
+             val t = System.currentTimeMillis()
+             // where you are exactly (and which way you're facing), for the map to open right there next time
+@@ -1777,6 +1791,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // with the GPS gone (a tunnel) a rough mobile-network position would throw the route off: keep estimating along the route instead
+         else if (route != null && !previewing && glideOnRoute &&
+             NavigationPolicy.shouldRejectNetworkPositionOnRoute(if (l.hasAccuracy()) l.accuracy.toDouble() else null, now - lastGpsTime)) return
++        lastUsed = l
+         val cur = LL(l.latitude, l.longitude)
+         var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
+         if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
+@@ -3857,6 +3872,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (!keepVia) via = stops
+         if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); dropTripSettings(); return }
+         val from = fix?.pos ?: map.center() ?: run { dropTripSettings(); return }
++        startedRough = fix?.let { !NavigationPolicy.gpsReliableForReroute(it.acc) } ?: true
+         if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
+         busy = true
+         routeJob = scope.launch {
+@@ -5671,15 +5687,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val f = fix ?: return
+         // in a tunnel (no fix for a while) the arrow keeps going along the route at the last speed for up to two minutes,
+         // instead of stopping and then jumping when the signal comes back
+-        val drOk = glideOnRoute && glideRoute != null && mSpeed > 3.0 && !previewing && simMode == 0
+         val rawAge = (now - mAt) / 1000.0
+         // How long it carries on without a fix. In a tunnel the route knows about (the last fix was in it, or just before it): for the
+         // time the rest of the tunnel takes at your speed (kept to the tunnel's speed limit) and a minute over, and the arrow stops at the
+         // tunnel's far end rather than running past it. Two minutes ended long tunnels with the arrow stopped and turning on the spot while
+         // the car drove on, with a roundabout right after one (desko1973, #480). Not known to be a tunnel: two minutes, or five on a fast road.
+         val tunHere = glideRoute?.tunnels?.firstOrNull { mProg >= it.first - 80.0 && mProg <= it.second }
++        // (a slow, rough last position, as indoors, is no driving: the arrow drove off along the route with the phone lying still)
++        val carryOn = tunHere != null || NavigationPolicy.carriesOnWithoutGps(f.acc, mSpeed)
++        val drOk = glideOnRoute && glideRoute != null && mSpeed > 3.0 && carryOn && !previewing && simMode == 0
+         val tunLimit = speedLimit
+-        val spdEst = if (tunHere != null && rawAge > 3.0 && tunLimit != null && tunLimit > 3.0) minOf(mSpeed, tunLimit * 1.1) else mSpeed
++        val spdEst = if (!carryOn && rawAge > 3.0) 0.0 else if (tunHere != null && rawAge > 3.0 && tunLimit != null && tunLimit > 3.0) minOf(mSpeed, tunLimit * 1.1) else mSpeed
+         val drMax = when {
+             tunHere != null -> (((tunHere.second - mProg) / maxOf(spdEst, 3.0)) + 60.0).coerceIn(120.0, 1200.0)
+             mSpeed > 12.0 -> 300.0
+@@ -6041,11 +6059,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         }
+         // (not while standing still off the road, in a driveway or a car park: the new route starts on the road, you're still off it,
+         // and it re-planned about every 5 s for as long as you stood there, stingone #463)
+-        if (gpsReliableForReroute && (s.dist > offLim || jump) && (jump || p.speed >= 1.0 || !speedKnown)) {
++        if (gpsReliableForReroute && (s.dist > offLim || jump) && (jump || p.speed >= 1.0 || !speedKnown || startedRough)) {
+             if (newFix) {
+                 // well off the route counts double, so a wrong turn is noticed in about two seconds instead of four or more
+                 offCount += NavigationPolicy.offRouteStrikeCount(jump, s.dist, offLim)
+-                if (offCount >= 3) reroute() else startPreReroute()
++                if (offCount >= 3) { reroute(silent = startedRough); startedRough = false } else startPreReroute()
+             }
+         } else if (wrongWay && newFix) {
+             if (System.currentTimeMillis() - lastReroute > 12_000L) { offCount += 2; if (offCount >= 3) reroute() else startPreReroute() }
+@@ -6054,6 +6072,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             offCount += 2
+             if (offCount >= 3) reroute() else startPreReroute()
+         } else if (gpsReliableForReroute && newFix) {
++            startedRough = false
+             // Still close to the route, but a vehicle moving away from its direction can indicate a wrong turn.
+             val seg = Geo.bearing(r.pts[s.segmentIndex], r.pts[min(s.segmentIndex + 1, r.pts.size - 1)])
+             if (NavigationPolicy.shouldCountHeadingAwayStrike(s.dist, p.speed, angDiff(seg, p.heading))) {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavigationPolicy.kt b/app/src/main/kotlin/com/headunit/launcher/NavigationPolicy.kt
+index 36388e5f..3fa7db33 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavigationPolicy.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavigationPolicy.kt
+@@ -73,6 +73,22 @@ internal object NavigationPolicy {
+     fun gpsReliableForReroute(accuracyMeters: Double): Boolean =
+         !accuracyMeters.isFinite() || accuracyMeters <= 0.0 || accuracyMeters <= 45.0
+ 
++    /**
++     * True for a rough position that says nothing new: the last one was much more exact, is under two minutes old and lies within the
++     * rough one's own error, and you're hardly moving. When the GPS starts again (Android Auto connecting, say) its first positions can
++     * be hundreds of metres out, and taking them put you in another street.
++     */
++    fun roughFixAddsNothing(accuracy: Double, lastAccuracy: Double, lastAgeMs: Long, distance: Double, speedMps: Double): Boolean =
++        accuracy.isFinite() && accuracy > 45.0 && lastAccuracy > 0.0 && accuracy > lastAccuracy * 1.5 &&
++            lastAgeMs in 0L..120_000L && distance <= accuracy && speedMps < 3.0
++
++    /**
++     * Whether the arrow may carry on along the route at the last speed when the GPS stops: not after a rough position at a low speed.
++     * Indoors such a position can show a speed while you're standing still.
++     */
++    fun carriesOnWithoutGps(accuracy: Double, speedMps: Double): Boolean =
++        !accuracy.isFinite() || accuracy <= 25.0 || speedMps >= 8.0
++
+     /**
+      * Reject uncertain network positions while following a route. Once GPS has been gone for a minute or more (a weak GPS aerial on a
+      * head unit, or a very long tunnel), a rough position up to 150 m is taken again, or the arrow would only ever be estimated.
+diff --git a/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt b/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
+new file mode 100644
+index 00000000..ae72ddb2
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
+@@ -0,0 +1,121 @@
++package com.headunit.launcher
++
++import android.content.Context
++import android.hardware.Sensor
++import android.hardware.SensorEvent
++import android.hardware.SensorEventListener
++import android.hardware.SensorManager
++import android.location.Location
++import android.location.LocationManager
++import android.os.SystemClock
++import kotlin.math.sqrt
++
++/**
++ * Keeps you where you are while you stand still. Indoors, or with the phone in a bag, the GPS wanders off by up to a hundred metres and
++ * makes up speeds of 20 km/h, with an error it says is only 20 m: that put you in another street, where the route was then planned from.
++ * A position only moves you when it's a good one, when you're really on the move, or when it stays far away.
++ */
++internal class StandingStill {
++    /** [speedError] in m/s, null when not known; [accuracy] in metres, 0 when not known. */
++    data class Reading(val pos: LL, val accuracy: Double, val speed: Double, val speedError: Double?, val atMs: Long)
++
++    private var held: Reading? = null
++    private var lastAtMs = 0L
++    private var moving = false
++    private var sureCount = 0
++    private var doubtCount = 0
++    private var farCount = 0
++
++    /** Where you are and how fast you go, given the new [r]. [lyingStill]: the phone's motion sensor says so (null: not known). */
++    fun next(r: Reading, lyingStill: Boolean?): Reading {
++        // the GPS was off for a while: you can be anywhere
++        if (r.atMs - lastAtMs > 120_000L) { held = null; moving = false; sureCount = 0; farCount = 0 }
++        lastAtMs = r.atMs
++        // a speed within twice its own error is no proof of moving
++        val sure = r.speed > maxOf(1.0, 2 * (r.speedError ?: 0.0)) && lyingStill != true
++        val exact = r.accuracy <= GOOD
++        if (moving) {
++            // standing still again after three positions; or after ten that may or may not be, as when you've gone indoors
++            doubtCount = if (sure) 0 else if (r.speed < 1.0 || lyingStill == true) doubtCount + 4 else doubtCount + 1
++            if (doubtCount < 10) { held = r; return r }
++            moving = false; sureCount = 0; farCount = 0
++        }
++        sureCount = if (sure) sureCount + 1 else 0
++        val h = held
++        farCount = if (h != null && Geo.dist(h.pos, r.pos) > 250.0 + 3 * r.accuracy) farCount + 1 else 0
++        if (sureCount >= 3 || (sure && exact)) { moving = true; doubtCount = 0; held = r; return r }
++        if (h == null || exact || r.accuracy < h.accuracy * 0.7 || farCount >= 5) {
++            farCount = 0
++            return r.copy(speed = 0.0).also { held = it }
++        }
++        return h.copy(speed = 0.0, atMs = r.atMs)
++    }
++
++    /** One for the phone's and the car's screen, so the car's starts from the same place when Android Auto connects. */
++    companion object : SensorEventListener {
++        /** Metres: positions this exact are always taken. */
++        private const val GOOD = 12.0
++        private val shared = StandingStill()
++        private var lastIn = 0L
++        private var lastOut: Location? = null
++        private val motion = Motion()
++        private val users = HashSet<Any>()
++
++        /** The phone's GPS position [l], or the place you're standing still at when [l] says nothing better. */
++        fun check(l: Location): Location {
++            if (l.provider != LocationManager.GPS_PROVIDER || !l.hasSpeed()) return l
++            // (both screens get the same position)
++            lastOut?.let { if (lastIn == l.elapsedRealtimeNanos) return it }
++            val at = l.elapsedRealtimeNanos / 1_000_000L
++            val out = shared.next(Reading(LL(l.latitude, l.longitude), if (l.hasAccuracy()) l.accuracy.toDouble() else 0.0, l.speed.toDouble(),
++                if (l.hasSpeedAccuracy()) l.speedAccuracyMetersPerSecond.toDouble() else null, at), motion.lyingStill(SystemClock.elapsedRealtime()))
++            return Location(l).apply {
++                latitude = out.pos.lat; longitude = out.pos.lon; speed = out.speed.toFloat()
++                if (l.hasAccuracy()) accuracy = out.accuracy.toFloat()
++            }.also { lastIn = l.elapsedRealtimeNanos; lastOut = it }
++        }
++
++        /** The last position, when it's from the past two minutes: better than what the phone remembers, which can be a rough one. */
++        fun recent(): Location? = lastOut?.takeIf { SystemClock.elapsedRealtimeNanos() - lastIn < 120_000_000_000L }
++
++        fun start(ctx: Context, user: Any) {
++            if (!users.add(user) || users.size > 1) return
++            val m = ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
++            m.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { m.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL) }
++        }
++
++        fun stop(ctx: Context, user: Any) {
++            if (!users.remove(user) || users.isNotEmpty()) return
++            (ctx.applicationContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager)?.unregisterListener(this)
++        }
++
++        override fun onSensorChanged(e: SensorEvent) = motion.add(sqrt((e.values[0] * e.values[0] + e.values[1] * e.values[1] + e.values[2] * e.values[2]).toDouble()), SystemClock.elapsedRealtime())
++        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
++    }
++
++    /** Whether the phone lies still, from its accelerometer: on a table there's only the sensor's own noise, in any vehicle far more. */
++    class Motion {
++        private var second = 0L
++        private var n = 0
++        private var sum = 0.0
++        private var squares = 0.0
++        private var quietSeconds = 0
++        private var judgedAt = 0L
++
++        fun add(force: Double, nowMs: Long) {
++            if (nowMs - second >= 1000L) {
++                if (n >= 3 && nowMs - second < 3000L) {
++                    val spread = sqrt(maxOf(0.0, squares / n - (sum / n) * (sum / n)))
++                    // (no noise at all is no real sensor)
++                    quietSeconds = if (spread in 0.0005..0.04) quietSeconds + 1 else 0
++                    judgedAt = nowMs
++                } else quietSeconds = 0
++                second = nowMs; n = 0; sum = 0.0; squares = 0.0
++            }
++            n++; sum += force; squares += force * force
++        }
++
++        /** Null when the sensor says nothing. */
++        fun lyingStill(nowMs: Long): Boolean? = if (judgedAt == 0L || nowMs - judgedAt > 3000L) null else quietSeconds >= 4
++    }
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt b/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt
+index e01ef061..8ef3cba9 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt
+@@ -199,4 +199,23 @@ class NavigationPolicyTest {
+         // a demo drive arrives on its simulated position
+         assertTrue(NavigationPolicy.mayDeclareArrival(isCar = false, carConnected = true, simulating = true, navStartMs = 5_000L, liveFixAtMs = 0L))
+     }
++
++    @Test fun aRoughPositionDoesNotReplaceABetterOneNearby() {
++        fun skip(acc: Double, last: Double = 18.0, age: Long = 15_000L, dist: Double = 200.0, speed: Double = 0.0) = NavigationPolicy.roughFixAddsNothing(acc, last, age, dist, speed)
++        assertTrue(skip(274.0))                      // the GPS starting again as Android Auto connects
++        assertTrue(skip(274.0, last = 100.0))        // still better than what came in
++        assertFalse(skip(30.0, dist = 20.0))         // good enough to use
++        assertFalse(skip(100.0, last = 90.0))        // no better than the new one
++        assertFalse(skip(274.0, dist = 400.0))       // really somewhere else
++        assertFalse(skip(274.0, age = 121_000L))     // too long ago
++        assertFalse(skip(274.0, speed = 12.0))       // driving
++        assertFalse(skip(274.0, last = 0.0))         // the last one's accuracy unknown
++    }
++
++    @Test fun aSlowRoughPositionIsNotCarriedOn() {
++        assertFalse(NavigationPolicy.carriesOnWithoutGps(40.0, 3.5))   // indoors, lying still
++        assertTrue(NavigationPolicy.carriesOnWithoutGps(40.0, 14.0))   // really driving
++        assertTrue(NavigationPolicy.carriesOnWithoutGps(8.0, 3.5))     // slow, but the GPS was sure
++        assertTrue(NavigationPolicy.carriesOnWithoutGps(0.0, 3.5))     // accuracy unknown
++    }
+ }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt b/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
+new file mode 100644
+index 00000000..1109d275
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
+@@ -0,0 +1,81 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class StandingStillTest {
++    private val start = LL(52.3731, 4.8926)
++    private var t = 1_000_000L
++    private val still = StandingStill()
++
++    /** [north] metres from the start; returns the metres it puts you at, and the speed. */
++    private fun fix(north: Double, acc: Double, speed: Double, err: Double? = 0.5, lying: Boolean? = null, gap: Long = 1000L): Pair<Double, Double> {
++        t += gap
++        val out = still.next(StandingStill.Reading(LL(start.lat + north / 111_195.0, start.lon), acc, speed, err, t), lying)
++        return Math.round(Geo.dist(start, out.pos)).toDouble() to out.speed
++    }
++
++    @Test fun theGpsWanderingIndoorsDoesNotMoveYou() {
++        repeat(5) { assertEquals(0.0 to 0.0, fix(0.0, 11.0, 0.0)) }
++        for ((far, acc, speed) in listOf(Triple(24.0, 16.0, 5.3), Triple(25.0, 30.0, 6.1), Triple(100.0, 31.0, 5.0), Triple(111.0, 21.0, 3.6), Triple(90.0, 20.0, 3.9)))
++            repeat(6) { assertEquals(0.0 to 0.0, fix(far, acc, speed, 4.1)) }
++    }
++
++    @Test fun aSpeedTheGpsIsSureOfDoesNotMoveAPhoneThatLiesStill() {
++        fix(0.0, 11.0, 0.0)
++        repeat(20) { assertEquals(0.0 to 0.0, fix(it * 5.0, 20.0, 5.0, 0.8, lying = true)) }
++    }
++
++    @Test fun ridingOffIsFollowedAtOnce() {
++        repeat(5) { fix(0.0, 5.0, 0.0) }
++        assertEquals(3.0 to 3.0, fix(3.0, 5.0, 3.0))
++        assertEquals(9.0 to 6.0, fix(9.0, 5.0, 6.0))
++    }
++
++    @Test fun ridingOffWithAWeakGpsIsFollowedInThreeSeconds() {
++        repeat(5) { fix(0.0, 8.0, 0.0) }
++        assertEquals(0.0, fix(6.0, 25.0, 6.0, 1.2).first, 0.0)
++        assertEquals(0.0, fix(12.0, 25.0, 6.0, 1.2).first, 0.0)
++        assertEquals(18.0 to 6.0, fix(18.0, 25.0, 6.0, 1.2))
++    }
++
++    @Test fun aWeakGpsWhileRidingIsLeftAlone() {
++        repeat(3) { fix(it * 14.0, 5.0, 14.0) }
++        for (i in 3..11) assertEquals(i * 14.0 to 4.0, fix(i * 14.0, 40.0, 4.0, 5.0))   // out of a tunnel, say
++        assertEquals(170.0 to 14.0, fix(170.0, 20.0, 14.0, 2.0))
++    }
++
++    @Test fun stoppingAndGoingIndoorsHoldsThePlace() {
++        repeat(3) { fix(it * 8.0, 5.0, 8.0) }
++        repeat(4) { fix(20.0, 6.0, 0.0) }
++        repeat(10) { assertEquals(20.0 to 0.0, fix(70.0, 25.0, 4.0, 3.5)) }
++    }
++
++    @Test fun aBetterPositionIsTaken() {
++        fix(80.0, 60.0, 0.0)
++        assertEquals(80.0, fix(20.0, 55.0, 0.0).first, 0.0)
++        assertEquals(20.0, fix(20.0, 30.0, 0.0).first, 0.0)
++        assertEquals(2.0, fix(2.0, 9.0, 0.0).first, 0.0)
++    }
++
++    @Test fun reallyBeingSomewhereElseIsNoticed() {
++        fix(0.0, 8.0, 0.0)
++        repeat(4) { assertEquals(0.0, fix(900.0, 30.0, 0.0).first, 0.0) }
++        assertEquals(900.0, fix(900.0, 30.0, 0.0).first, 0.0)
++        assertEquals(400.0, fix(400.0, 40.0, 0.0, gap = 121_000L).first, 0.0)     // the GPS was off
++    }
++
++    @Test fun lyingStillIsReadFromTheMotionSensor() {
++        fun after(noise: Double): Boolean? = StandingStill.Motion().let { m ->
++            for (i in 0..50) m.add(9.81 + (if (i % 2 == 0) noise else -noise), 5_000L + i * 200L)
++            m.lyingStill(15_000L)
++        }
++        assertTrue(after(0.01)!!)        // on a table
++        assertFalse(after(0.2)!!)        // an engine running
++        assertFalse(after(0.0)!!)        // a virtual phone: no real sensor
++        assertNull(StandingStill.Motion().lyingStill(1000L))
++    }
++}
+-- 
+2.56.1
+

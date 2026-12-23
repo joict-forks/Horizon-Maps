@@ -1,0 +1,88 @@
+From ca47201235b07755c51803932a2da7fccc4f273f Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 12:26:23 +0100
+Subject: [PATCH] feat: choose the voice for directions in the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 20 ++++++++++++++++++-
+ .../kotlin/com/headunit/launcher/Prefs.kt     |  2 ++
+ .../headunit/launcher/ui/SettingsScreen.kt    |  7 +++++++
+ 3 files changed, 28 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 119e89d0..52fac741 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -9379,11 +9379,27 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         var r: Int? = null
+         for (loc in L.voiceLocales) {
+             r = try { t.setLanguage(loc) } catch (e: Exception) { TextToSpeech.LANG_NOT_SUPPORTED }
+-            if (r != null && r >= TextToSpeech.LANG_AVAILABLE) return r
++            if (r != null && r >= TextToSpeech.LANG_AVAILABLE) { useOwnVoice(t); return r }
+         }
+         return r
+     }
+ 
++    /** The voice picked in Settings, set after the language (which puts the phone's usual voice back); left alone when it's gone. */
++    private fun useOwnVoice(t: TextToSpeech) {
++        val name = prefs.s(PreferenceKeys.VOICE_NAME, "")
++        voiceName = name
++        if (name.isEmpty()) return
++        try { voices().firstOrNull { it.name == name }?.let { t.voice = it } } catch (e: Exception) { }
++    }
++    private var voiceName = ""
++
++    /** The voices for the app's language that are on the phone itself (they work with no signal), by country and name. */
++    fun voices(): List<android.speech.tts.Voice> = try {
++        val lang = L.voiceLocales.map { it.isO3Language }
++        tts?.voices.orEmpty().filter { v -> !v.isNetworkConnectionRequired && TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED !in v.features.orEmpty() &&
++            !v.name.endsWith("-language") && v.locale.isO3Language in lang }.sortedWith(compareBy({ it.locale.country }, { it.name }))
++    } catch (e: Exception) { emptyList() }
++
+     /** The language setting changed: the directions and the voice switch to it (the voice says so if it has no voice for it). */
+     fun setLanguage(setting: String) {
+         if (!L.set(setting)) return
+@@ -9529,6 +9545,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         lastSpoken = text; lastSpokenAt = nowMs
+         val ch = prefs.s(PreferenceKeys.VOICE_CHANNEL, "nav")
+         if (ch != voiceChan) { voiceChan = ch; try { tts?.setAudioAttributes(speechAttrs) } catch (e: Exception) { } }
++        // (picked on the phone while the car's screen is running, say)
++        if (prefs.s(PreferenceKeys.VOICE_NAME, "") != voiceName) setVoiceLanguage()
+         duck()
+         // a direction cuts off whatever is being said; an alert waits its turn, so a speed limit or camera call can no longer
+         // cut a direction off half way (with limits changing often in town, some directions were never heard)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index de2c8ba8..7ffeba2c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -537,6 +537,8 @@ internal object PreferenceKeys {
+     const val ZONEWARN = "zonewarn"
+     const val TT_MAP_FIX = "ttmapfix"
+     const val VOICE_CHANNEL = "voicechan"
++    /** The speech engine's own name for the voice picked for directions; empty for the phone's usual one. */
++    const val VOICE_NAME = "voicename"
+     /** The music is paused while the voice speaks, instead of lowered (bluelions25 #338: lowered, but not low enough). */
+     const val VOICE_PAUSES_MUSIC = "voicepausesmusic"
+     /** The voice is made into a sound file and played by the app itself, like the chimes (bluelions25 #331). */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+index f4bd1536..afc0e2b5 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+@@ -1024,6 +1024,13 @@ private fun SoundSection(prefs: Prefs, engine: NavEngine) {
+             if (it > 0) prefs.put(PreferenceKeys.VOICE_VIA_APP, true)
+             engine.testVoice()
+         }
++        val voices = remember { engine.voices() }
++        if (voices.size > 1) {
++            val names = voices.groupBy { it.locale.country }.flatMap { (country, vs) -> vs.mapIndexed { i, v -> v.name to listOf(v.locale.displayCountry.ifBlank { country }, "${i + 1}").filter { it.isNotBlank() }.joinToString(" ") } }
++            SChoice(L.t("Voice"), listOf("" to L.t("Automatic")) + names, prefs.s(PreferenceKeys.VOICE_NAME, "").takeIf { n -> voices.any { it.name == n } }.orEmpty(), wrap = true) {
++                prefs.put(PreferenceKeys.VOICE_NAME, it); engine.testVoice()
++            }
++        }
+         SItem(L.t("Voice and language"), L.t("Uses the system text-to-speech voice")) { SButton(L.t("Open")) { openSystemSettings(ctx, "com.android.settings.TTS_SETTINGS") } }
+         SItem(L.t("Volume")) { SButton(L.t("Open")) { openSystemSettings(ctx, Settings.ACTION_SOUND_SETTINGS) } }
+     }
+-- 
+2.56.1
+

@@ -1,0 +1,458 @@
+From d51b1e74e7fa7d3caaca2325666574eb017f0eb8 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 14:40:06 +0100
+Subject: [PATCH] feat: choose what to avoid for one trip
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 51 ++++++++++++++-----
+ .../kotlin/com/headunit/launcher/RouteSync.kt | 15 ++++--
+ .../kotlin/com/headunit/launcher/TripAvoid.kt | 25 +++++++++
+ .../com/headunit/launcher/ui/CarOverlay.kt    | 26 ++++++++++
+ .../com/headunit/launcher/ui/ImmersiveNav.kt  |  4 ++
+ .../com/headunit/launcher/ui/NavPage.kt       | 42 +++++++++++++++
+ .../headunit/launcher/ExternalLinksTest.kt    | 10 ----
+ .../com/headunit/launcher/TripAvoidTest.kt    | 40 +++++++++++++++
+ 8 files changed, 184 insertions(+), 29 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 6efda3d3..8e59d910 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -850,7 +850,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // the app was navigating a moment ago (Android restarted it, e.g. when the screen switched between day and night):
+                 // carry straight on, stops included, without asking
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
+-                if (o.optBoolean("nomw") && RouteSync.current == null) RouteSync.noMotorwaysTo = d.pos
++                if (RouteSync.current == null) TripAvoid.load(d.pos, o.optString("avoid"))?.let { RouteSync.tripAvoid = it }
+                 val vs = o.optJSONArray("v")
+                 val stops = if (vs == null) emptyList() else (0 until vs.length()).mapNotNull { i -> try { val q = vs.getJSONObject(i); Place(q.optString("n"), q.optString("s"), LL(q.getDouble("la"), q.getDouble("lo"))) } catch (e: Exception) { null } }
+                 scope.launch {
+@@ -868,7 +868,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // carry on ("Resume trip" on the phone; on Android Auto a card that carries on by itself after a few seconds).
+                 // Not when you're already at the destination
+                 val d = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
+-                if (o.optBoolean("nomw") && RouteSync.current == null) RouteSync.noMotorwaysTo = d.pos
++                if (RouteSync.current == null) TripAvoid.load(d.pos, o.optString("avoid"))?.let { RouteSync.tripAvoid = it }
+                 resume = d
+                 scope.launch {
+                     var n = 0
+@@ -3392,14 +3392,33 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** Settings › Junction zoom: -1 further, 0 usual, 1 closer, 2 closest (#415). */
+     private fun junctionZoomLevel(): Int = (prefs.s(PreferenceKeys.JUNCTION_ZOOM, "0").toIntOrNull() ?: 0).coerceIn(-1, 2)
+ 
++    /** Whether the settings avoid [what] on this trip. */
++    private fun usuallyAvoids(what: Avoid): Boolean = when (what) {
++        Avoid.MOTORWAYS -> NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
++            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM)
++        Avoid.TOLLS -> prefs.b(PreferenceKeys.AVOID_TOLL, false)
++        Avoid.FERRIES -> prefs.b(PreferenceKeys.AVOID_FERRY, false)
++    }
++
++    /** Whether the trip to [to] avoids [what]: as chosen for that trip, or else as in Settings. */
++    fun avoids(what: Avoid, to: LL? = dest?.pos): Boolean = to?.let { RouteSync.avoidFor(it) }?.choice?.get(what) ?: usuallyAvoids(what)
++
++    /** Avoids [what] on this trip only, or not, and works the route out again. */
++    fun setTripAvoid(what: Avoid, on: Boolean) {
++        val d = dest ?: return
++        // (the route is still being worked out: a second plan at the same time could finish first)
++        if (busy) return
++        RouteSync.tripAvoid = TripAvoid.with(RouteSync.avoidFor(d.pos), d.pos, what, on, usuallyAvoids(what))
++        val underWay = route != null && !previewing
++        rerouteForSettings()
++        if (underWay) RouteSync.replan(this, d)
++    }
++
+     private fun syncRoutePrefs(from: LL? = null, to: LL? = null, newTrip: Boolean = false) {
+         // Avoid motorways on short trips: judged once, from where the trip started (a reroute plans from where you are, and a long
+         // trip would otherwise start avoiding them near the end)
+         if (to != null && (newTrip || mwFor?.let { Geo.dist(it, to) > 50.0 } != false)) { mwFor = to; mwTripM = from?.let { Geo.dist(it, to) } }
+-        val avoidMw = NavigationPolicy.avoidMotorways(prefs.b(PreferenceKeys.AVOID_MOTORWAY, false), prefs.b(PreferenceKeys.AVOID_MOTORWAY_SHORT, false),
+-            prefs.i(PreferenceKeys.AVOID_MOTORWAY_UNDER, 32187), mwTripM) ||
+-            // (the link that started this trip asked for it)
+-            (to != null && RouteSync.keepsOffMotorways(to))
++        val avoidMw = avoids(Avoid.MOTORWAYS, to); val avoidToll = avoids(Avoid.TOLLS, to)
+         // areas to keep out of: roads you asked to avoid on this trip, and clean air zones when that is switched on
+         // (a zone you start or finish in cannot be avoided, so it is left out)
+         val rects = ArrayList<Pair<LL, LL>>(sessionAvoid)
+@@ -3471,9 +3490,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         Vehicle.avoidMotorways = avoidMw
+         OfflineRouter.exclude = rings
+         TomTomRest.avoid = listOfNotNull(
+-            if (prefs.b(PreferenceKeys.AVOID_TOLL, false)) "tollRoads" else null,
++            if (avoidToll) "tollRoads" else null,
+             if (avoidMw) "motorways" else null,
+-            if (prefs.b(PreferenceKeys.AVOID_FERRY, false)) "ferries" else null,
++            if (avoids(Avoid.FERRIES, to)) "ferries" else null,
+             if (prefs.b(PreferenceKeys.AVOID_TRAIN, false)) "carTrains" else null,
+             if (prefs.b(PreferenceKeys.AVOID_UNPAVED, true)) "unpavedRoads" else null,
+         )
+@@ -3487,8 +3506,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 k * 0.7, k, k * 1.45, now, batt)
+         } else ""
+         // tolls avoided only in chosen countries (when "Avoid toll roads" itself is off)
+-        MapboxRest.offerNoToll = prefs.b(PreferenceKeys.OFFER_NO_TOLL, true) && !prefs.b(PreferenceKeys.AVOID_TOLL, false)
+-        MapboxRest.tollCountries = if (prefs.b(PreferenceKeys.AVOID_TOLL, false)) emptySet()
++        MapboxRest.offerNoToll = prefs.b(PreferenceKeys.OFFER_NO_TOLL, true) && !avoidToll
++        // (nor when toll roads are allowed for this trip)
++        MapboxRest.tollCountries = if (avoidToll || to?.let { RouteSync.avoidFor(it) }?.choice?.get(Avoid.TOLLS) == false) emptySet()
+             else prefs.s(PreferenceKeys.AVOID_TOLL_COUNTRIES, "").split(',').map { it.trim().uppercase() }.filter { it.length == 2 }.toSet()
+     }
+ 
+@@ -3770,6 +3790,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // Walk or Cycle, so it never switches back to driving and starts the countdown by itself)
+         endWalk(); walkDone = null; if (!keepVia) resetTripMode()
+         if (!keepVia) plainEndFor = null
++        // (what was chosen to avoid was for another trip)
++        if (!keepVia && RouteSync.current == null && RouteSync.avoidFor(to.pos) == null) RouteSync.tripAvoid = null
+         // a GPX track picked from the search (on the car screen, say): drive it rather than to its start
+         if (to.web.startsWith("gpx:")) { driveTrack(to.web.removePrefix("gpx:")); return }
+         // Changing stops during a live trip keeps its completed share; a genuinely new destination starts at zero.
+@@ -3923,7 +3945,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         startSaidAt = System.currentTimeMillis()
+         try { startDriven() } catch (e: Exception) { }
+         lastFasterCheck = System.currentTimeMillis(); faster = null; lastTrafficAt = 0L
+-        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("nomw", RouteSync.keepsOffMotorways(d.pos)).put("t", System.currentTimeMillis()).toString()) }
++        dest?.let { d -> prefs.put(PreferenceKeys.RESUME, org.json.JSONObject().put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("avoid", RouteSync.avoidFor(d.pos)?.save().orEmpty()).put("t", System.currentTimeMillis()).toString()) }
+         following = true
+         // Settings > Offline maps > Save every route's map: the Mapbox map along this route, kept for when signal drops
+         try { route?.let { r -> MapboxOffline.autoSaveRoute(ctx, prefs, offlineRouteName(), r.pts, onWifi()) } } catch (e: Throwable) { }
+@@ -4214,6 +4236,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         demoNext = false
+         // (only a trip under way: cancelling a route choice leaves the other screen's trip alone)
+         if (route != null && !previewing) try { RouteSync.ended(this) } catch (e: Exception) { }
++        else if (previewing && RouteSync.current == null) RouteSync.tripAvoid = null
+         itineraryOpen = false
+         cancelWaiting()
+         map.stopFly()
+@@ -5307,7 +5330,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val planning = routeJob?.isActive == true
+         if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
+         if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
+-        fun go(p: Place) { if (driving()) endRoute(); RouteSync.noMotorwaysTo = if (t.noMotorways) p.pos else null; startRoute(p, startNow = true) }
++        fun go(p: Place) { if (driving()) endRoute(); RouteSync.tripAvoid = if (t.noMotorways) TripAvoid(p.pos, mapOf(Avoid.MOTORWAYS to true)) else null; startRoute(p, startNow = true) }
+         val q = t.query?.trim().orEmpty()
+         val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
+         when {
+@@ -7744,7 +7767,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var lastBeat = 0L
+ 
+     /** "Not now" on the offer to carry on: it's forgotten. */
+-    fun forgetResume() { resume = null; if (route == null) RouteSync.noMotorwaysTo = null; prefs.put(PreferenceKeys.RESUME, "{}") }
++    fun forgetResume() { resume = null; if (route == null) RouteSync.tripAvoid = null; prefs.put(PreferenceKeys.RESUME, "{}") }
+ 
+     /** A trip ended by itself while you were stopped part way (see onPosition): kept as paused, to offer for 3 hours (#pc4096). */
+     private fun keepPaused(saved: String) {
+@@ -7763,7 +7786,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val d = dest ?: return
+         try {
+             val o = org.json.JSONObject(prefs.s(PreferenceKeys.RESUME, "{}"))
+-            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("nomw", RouteSync.keepsOffMotorways(d.pos)).put("b", now)
++            o.put("n", d.name).put("s", d.sub).put("la", d.pos.lat).put("lo", d.pos.lon).put("avoid", RouteSync.avoidFor(d.pos)?.save().orEmpty()).put("b", now)
+             if (!o.has("t")) o.put("t", now)
+             val a = org.json.JSONArray()
+             for (v in via) a.put(org.json.JSONObject().put("n", v.name).put("s", v.sub).put("la", v.pos.lat).put("lo", v.pos.lon))
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+index c5c66ba0..2a53747f 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+@@ -16,11 +16,11 @@ object RouteSync {
+     /** The trip under way (destination and stops), so an engine that starts later joins it. */
+     @Volatile var current: Pair<Place, List<Place>>? = null
+         private set
+-    /** Where a trip that keeps off motorways goes, when the link that started it asked for that (null otherwise). */
+-    @Volatile var noMotorwaysTo: LL? = null
++    /** What was chosen to avoid for one trip, on the route's screen or by the link that started it (null: as in Settings). */
++    var tripAvoid by androidx.compose.runtime.mutableStateOf<TripAvoid?>(null)
+ 
+-    /** Whether the trip to [to] keeps off motorways for that link (the route may end at the street entrance, a little way from the place itself). */
+-    fun keepsOffMotorways(to: LL): Boolean = noMotorwaysTo?.let { Geo.dist(it, to) < 300.0 } == true
++    /** The choices for the trip to [to], if it's that trip. */
++    fun avoidFor(to: LL): TripAvoid? = tripAvoid?.takeIf { it.isFor(to) }
+ 
+     /** True while an Android Auto screen is connected (for the phone's "navigating on your car" screen). */
+     var carOn by androidx.compose.runtime.mutableStateOf(false)
+@@ -78,6 +78,11 @@ object RouteSync {
+         for (e in others(from)) apply { e.followRoute(dest, via) }
+     }
+ 
++    /** What to avoid changed on [from] during the trip to [dest]: the other screen, on the same trip, works its route out again too. */
++    fun replan(from: NavEngine, dest: Place) {
++        for (e in others(from)) if (e.route != null && !e.previewing && e.dest?.let { Geo.dist(it.pos, dest.pos) < 300.0 } == true) apply { e.rerouteForSettings() }
++    }
++
+     /** True when some engine still connected is guiding (so the background GPS service must stay on). */
+     fun anyGuiding(): Boolean = synchronized(engines) { engines.any { it.route != null && !it.previewing } }
+ 
+@@ -85,7 +90,7 @@ object RouteSync {
+     fun ended(from: NavEngine) {
+         // an engine that has already left (the car screen being unplugged) doesn't end the phone's trip
+         if (applying || synchronized(engines) { from !in engines }) return
+-        current = null; noMotorwaysTo = null
++        current = null; tripAvoid = null
+         for (e in others(from)) if (e.route != null) apply { e.endRoute() }
+     }
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt b/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
+new file mode 100644
+index 00000000..3ce4bf54
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/TripAvoid.kt
+@@ -0,0 +1,25 @@
++package com.headunit.launcher
++
++/** What one trip can keep off, whatever the settings say. [id] is how a trip under way is saved. */
++enum class Avoid(val id: String) { MOTORWAYS("motorways"), TOLLS("tolls"), FERRIES("ferries") }
++
++/** The choices made for the trip to [to] only: true avoids, false allows it even when the settings avoid it. The rest follows the settings. */
++data class TripAvoid(val to: LL, val choice: Map<Avoid, Boolean>) {
++    /** Whether [p] is where this trip goes (a route may end at the street entrance, a little way from the place itself). */
++    fun isFor(p: LL): Boolean = Geo.dist(to, p) < 300.0
++
++    /** "motorways,-tolls": motorways avoided, toll roads allowed. */
++    fun save(): String = choice.entries.joinToString(",") { (if (it.value) "" else "-") + it.key.id }
++
++    companion object {
++        fun load(to: LL, saved: String): TripAvoid? = saved.split(',').mapNotNull { s ->
++            Avoid.entries.firstOrNull { it.id == s.removePrefix("-") }?.let { it to !s.startsWith("-") }
++        }.toMap().takeIf { it.isNotEmpty() }?.let { TripAvoid(to, it) }
++
++        /** [old] with [what] set to [on]; a choice that is what the settings do anyway ([usual]) needs no keeping. */
++        fun with(old: TripAvoid?, to: LL, what: Avoid, on: Boolean, usual: Boolean): TripAvoid? {
++            val choice = old?.choice.orEmpty().let { if (on == usual) it - what else it + (what to on) }
++            return if (choice.isEmpty()) null else TripAvoid(to, choice)
++        }
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+index f860318e..9169693e 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
+ import androidx.compose.foundation.layout.Arrangement
+ import androidx.compose.foundation.layout.Box
+ import androidx.compose.foundation.layout.BoxWithConstraints
++import androidx.compose.material.icons.rounded.Block
+ import androidx.compose.material.icons.rounded.Eco
+ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.Row
+@@ -1014,6 +1015,7 @@ private fun TripCard(engine: NavEngine, actions: CarActions, fill: Boolean, oneL
+                 Text(s.arrive + " · " + Geo.fmtDur(s.secs), color = Good, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, softWrap = false, overflow = TextOverflow.Ellipsis)
+             }
+         }
++        CarAvoidLine(engine, w)
+         val end: @Composable (androidx.compose.ui.unit.Dp) -> Unit = { sz ->
+             // end the route, as in the app
+             Box(Modifier.size(sz).clip(btnShape(LocalVw.current.rich, sz)).background(Bad).carTap("end") { engine.endRoute() }, contentAlignment = Alignment.Center) {
+@@ -1108,6 +1110,30 @@ private fun TripCard(engine: NavEngine, actions: CarActions, fill: Boolean, oneL
+     }
+ }
+ 
++/** What this trip keeps off, on the car's trip card; nothing when it avoids nothing. A tap shows the choices under each other, for a while. */
++@Composable
++private fun CarAvoidLine(engine: NavEngine, w: Modifier) {
++    val c = LocalVw.current
++    val names = tripAvoidNames()
++    val avoided = names.filter { engine.avoids(it.first) }.joinToString(", ") { it.second.lowercase() }
++    var choosing by remember { mutableStateOf(false) }
++    LaunchedEffect(choosing, avoided) { if (choosing) { kotlinx.coroutines.delay(12_000L); choosing = false } }
++    if (choosing) Column(w.padding(start = 16.dp, end = 16.dp, top = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
++        for ((what, name) in names) {
++            val on = engine.avoids(what)
++            Row(Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(12.dp)).background(if (on) Warn.copy(alpha = 0.22f) else c.line)
++                .carTap("avoid-" + what.id) { engine.setTripAvoid(what, !on) }.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
++                Text(name, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
++                Text(L.t(if (on) "Avoid" else "Allowed"), color = if (on) Warn else c.sub, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
++            }
++        }
++    } else if (avoided.isNotEmpty()) Row(w.carTap("trip-avoid") { choosing = true }.padding(start = 16.dp, end = 16.dp, top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
++        androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Rounded.Block, null, tint = Warn, modifier = Modifier.size(with(LocalDensity.current) { 22.sp.toDp() }))
++        Text(L.t("Avoids {0}", avoided), color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
++            modifier = Modifier.weight(1f).padding(start = 8.dp))
++    }
++}
++
+ /** Settings > Android Auto > Button size, for the round buttons the app draws on the car screen. */
+ private fun carButtonScale(engine: NavEngine): Float = engine.prefs.i(PreferenceKeys.CAR_BUTTON_SIZE, 100).coerceIn(70, 150) / 100f
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index cf6428f3..1d936a42 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -1335,6 +1335,8 @@ private fun OptionsSheet(engine: NavEngine, shareEta: () -> Unit, wide: Boolean
+                     TileSpec(Icons.Rounded.Route, L.t("Overview"), c.accent, { engine.overview(); close() }),
+                     TileSpec(Icons.Rounded.Share, L.t("Share ETA"), Good, { shareEta(); close() }),
+                 ))
++                SheetHeading(L.t("Avoid"))
++                TripAvoidRow(engine)
+             }
+         }
+         val restPart: @Composable () -> Unit = {
+@@ -1532,6 +1534,7 @@ private fun TripArea(engine: NavEngine, shareEta: () -> Unit, narrow: Boolean =
+                 }
+                 // the next stop, when there is one: its name, when you'll get there and how far (d3stiny999, #437)
+                 if ((narrow || rowPx > 0) && (!slim || engine.prefs.b(PreferenceKeys.SHEET_NEXT_STOP, false))) NextStopLine(engine, barMod.padding(start = if (narrow) 12.dp else 14.dp, end = if (narrow) 12.dp else 14.dp, top = 6.dp))
++                if (narrow || rowPx > 0) TripAvoidLine(engine, barMod.padding(start = if (narrow) 12.dp else 14.dp, end = if (narrow) 12.dp else 14.dp, top = 6.dp))
+                 // electric: roughly how much battery you'll arrive with (amber under 20%, red under 10%)
+                 val evPct = engine.evArrivalPct()
+                 val evStat = evPct != null && engine.prefs.b(PreferenceKeys.EV_PCT_CARD, true)
+@@ -2215,6 +2218,7 @@ private fun TripSheet(engine: NavEngine, media: Boolean, screenH: Dp, level: com
+         if (engine.showRouteBar && (showBarFull || showBarThin)) RouteBar(engine, Modifier.fillMaxWidth().padding(start = 22.dp, end = 22.dp, top = 6.dp, bottom = 2.dp), thin = !showBarFull)
+         // the next stop (#437): here too, as a phone held upright shows this sheet rather than the trip card
+         if (showNext) NextStopLine(engine, Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 8.dp))
++        TripAvoidLine(engine, Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 8.dp))
+         Row(Modifier.fillMaxWidth().padding(start = 22.dp, end = 18.dp, top = if (short) 2.dp else 8.dp, bottom = if (short) 8.dp else 12.dp), verticalAlignment = Alignment.CenterVertically,
+             horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+             // (the figures take what room is left and are clipped if the screen is too narrow or its text too large, so the buttons
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+index 8cbc0e70..901e14da 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+@@ -63,6 +63,7 @@ import androidx.compose.material.icons.rounded.ChevronLeft
+ import androidx.compose.material.icons.rounded.ChevronRight
+ import androidx.compose.material.icons.rounded.Mic
+ import androidx.compose.material.icons.rounded.Check
++import androidx.compose.material.icons.rounded.Block
+ import androidx.compose.material.icons.rounded.Route
+ import androidx.compose.material.icons.rounded.Bookmarks
+ import androidx.compose.material.icons.rounded.Place
+@@ -109,6 +110,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
+ import androidx.compose.runtime.setValue
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
++import androidx.compose.ui.draw.alpha
+ import androidx.compose.ui.draw.clip
+ import androidx.compose.ui.geometry.Offset
+ import androidx.compose.ui.draw.drawBehind
+@@ -254,12 +256,17 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
+             PanelChip(Icons.Rounded.AddLocationAlt, if (engine.via.isEmpty()) L.t("+ Stop") else engine.via.joinToString(" › ") { it.name }, openPart == "stops") {
+                 openPart = if (openPart == "stops") "" else "stops"
+             }
++            val avoided = tripAvoidNames().filter { engine.avoids(it.first) }.joinToString(", ") { it.second }
++            PanelChip(Icons.Rounded.Block, if (avoided.isEmpty()) L.t("Avoid") else L.t("Avoid") + " · " + avoided, openPart == "avoid") {
++                openPart = if (openPart == "avoid") "" else "avoid"
++            }
+             engine.destRain?.let { Text(it, color = Warn, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+         }
+         if (openPart == "leave") Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
+             horizontalArrangement = Arrangement.spacedBy(6.dp)) { leavePart() }
+         if (openPart == "stops") Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
+             horizontalArrangement = Arrangement.spacedBy(6.dp)) { stopsPart() }
++        if (openPart == "avoid") TripAvoidRow(engine)
+     }
+     // electric: the battery now, the least you want to arrive with, and the eco route; a charging stop is then suggested
+     // below if the trip needs one
+@@ -491,6 +498,41 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
+     }
+ }
+ 
++internal fun tripAvoidNames() = listOf(com.headunit.launcher.Avoid.MOTORWAYS to L.t("Motorways"), com.headunit.launcher.Avoid.TOLLS to L.t("Tolls"),
++    com.headunit.launcher.Avoid.FERRIES to L.t("Ferries"))
++
++/** What the trip under way keeps off ("Avoids motorways, tolls"), so a longer route explains itself; nothing when it avoids nothing. A tap
++ *  shows the choices in its place, for a while. */
++@Composable
++internal fun TripAvoidLine(engine: NavEngine, modifier: Modifier) {
++    val avoided = tripAvoidNames().filter { engine.avoids(it.first) }.joinToString(", ") { it.second.lowercase() }
++    var choosing by remember { mutableStateOf(false) }
++    LaunchedEffect(choosing, avoided) { if (choosing) { kotlinx.coroutines.delay(12_000L); choosing = false } }
++    if (choosing) { Box(modifier) { TripAvoidRow(engine) }; return }
++    if (avoided.isEmpty()) return
++    val c = LocalVw.current
++    Row(modifier.clip(RoundedCornerShape(14.dp)).background(c.tile).clickable { choosing = true }.padding(horizontal = 12.dp, vertical = 9.dp),
++        verticalAlignment = Alignment.CenterVertically) {
++        Icon(Icons.Rounded.Block, null, tint = Warn, modifier = Modifier.size(20.dp))
++        Text(L.t("Avoids {0}", avoided), color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis,
++            modifier = Modifier.weight(1f).padding(start = 10.dp))
++        Text(L.t("Change"), color = c.accent, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, modifier = Modifier.padding(start = 10.dp))
++    }
++}
++
++/** What to avoid on this trip only: a tap works the route out again, and the next trip follows Settings again. Dimmed while it's worked out. */
++@Composable
++internal fun TripAvoidRow(engine: NavEngine) {
++    Row(Modifier.fillMaxWidth().alpha(if (engine.busy) 0.5f else 1f).horizontalScroll(rememberScrollState()), verticalAlignment = Alignment.CenterVertically,
++        horizontalArrangement = Arrangement.spacedBy(6.dp)) {
++        for ((what, name) in tripAvoidNames()) {
++            val on = engine.avoids(what)
++            Pill(if (on) "$name ✓" else name, on, { engine.setTripAvoid(what, !on) })
++        }
++        Text(L.t("This trip only"), color = LocalVw.current.sub, fontSize = 13.sp, modifier = Modifier.padding(horizontal = 6.dp))
++    }
++}
++
+ /**
+  * One of your saved routes in the route choice (#321): "Home → Work (morning) · +2 min" against the quickest of the others
+  * ("2 min faster", "same time"), or null for a normal route.
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index e833c69b..f3d5c91b 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -51,16 +51,6 @@ class ExternalLinksTest {
+         assertFalse(ExternalLinks.parse("geo:0,0?q=coffee+shop&avoid=motorways")!!.noMotorways)
+     }
+ 
+-    @Test fun onlyThatTripKeepsOffMotorways() {
+-        val there = LL(52.2112, 5.9699)
+-        try {
+-            assertFalse(RouteSync.keepsOffMotorways(there))
+-            RouteSync.noMotorwaysTo = there
+-            assertTrue(RouteSync.keepsOffMotorways(LL(52.2121, 5.9699)))
+-            assertFalse(RouteSync.keepsOffMotorways(LL(52.2212, 5.9699)))
+-        } finally { RouteSync.noMotorwaysTo = null }
+-    }
+-
+     @Test fun stopsTheTrip() {
+         val t = ExternalLinks.parse("geo:0,0?intent=stop_navigation")!!
+         assertTrue(t.stop)
+diff --git a/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt b/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
+new file mode 100644
+index 00000000..b723eacc
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/TripAvoidTest.kt
+@@ -0,0 +1,40 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class TripAvoidTest {
++    private val there = LL(52.2112, 5.9699)
++
++    @Test fun countsForThatDestinationOnly() {
++        val t = TripAvoid(there, mapOf(Avoid.MOTORWAYS to true))
++        assertTrue(t.isFor(LL(52.2121, 5.9699)))
++        assertFalse(t.isFor(LL(52.2212, 5.9699)))
++        try {
++            assertNull(RouteSync.avoidFor(there))
++            RouteSync.tripAvoid = t
++            assertEquals(t, RouteSync.avoidFor(there))
++            assertNull(RouteSync.avoidFor(LL(52.2212, 5.9699)))
++        } finally { RouteSync.tripAvoid = null }
++    }
++
++    @Test fun aChoiceIsKeptOnlyWhileItDiffersFromTheSettings() {
++        val on = TripAvoid.with(null, there, Avoid.MOTORWAYS, on = true, usual = false)
++        assertEquals(mapOf(Avoid.MOTORWAYS to true), on?.choice)
++        val both = TripAvoid.with(on, there, Avoid.TOLLS, on = false, usual = true)
++        assertEquals(mapOf(Avoid.MOTORWAYS to true, Avoid.TOLLS to false), both?.choice)
++        assertEquals(mapOf(Avoid.TOLLS to false), TripAvoid.with(both, there, Avoid.MOTORWAYS, on = false, usual = false)?.choice)
++        assertNull(TripAvoid.with(on, there, Avoid.MOTORWAYS, on = false, usual = false))
++    }
++
++    @Test fun survivesARestart() {
++        val t = TripAvoid(there, mapOf(Avoid.MOTORWAYS to true, Avoid.TOLLS to false))
++        assertEquals("motorways,-tolls", t.save())
++        assertEquals(t, TripAvoid.load(there, t.save()))
++        assertNull(TripAvoid.load(there, ""))
++        assertNull(TripAvoid.load(there, "something"))
++    }
++}
+-- 
+2.56.1
+
