@@ -15,3 +15,7 @@ patches:
     why: The user has no Mapbox token and TomTom refuses its own map for their key, which left the map black and asked for a Mapbox key at every start.
   - file: 0004-give-the-development-app-its-own-icon.patch
     why: The development app sits beside the released one on the phone and the car screen, and with the same icon the user couldn't tell them apart. Debug builds only.
+  - file: 0005-draw-tomtom-s-routes-on-the-map-s-own-ro.patch
+    why: TomTom's directions follow its older map, so the route line lay beside the road on the OpenStreetMap map, most visibly on roundabouts.
+  - file: 0006-choose-the-voice-for-directions-in-the-a.patch
+    why: The user dislikes the phone's standard voice and wants to pick another one for navigation only.
