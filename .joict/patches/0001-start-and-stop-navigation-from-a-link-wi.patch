@@ -1,10 +1,19 @@
-From: fork-keeper
-Subject: [PATCH] Start and stop navigation from a link without a tap
+From 02d678f5080e417a2fb1fbb7ece58e3aa8197215 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Tue, 22 Dec 2026 20:56:23 +0100
+Subject: [PATCH] feat: start and stop navigation from a link without a tap
 
-Home Assistant voice has to start and stop navigation on the motorcycle hands-free; upstream links only open the route choice.
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
+ INTEGRATION.md                                | 11 +++++++
+ .../com/headunit/launcher/ExternalLinks.kt    | 14 +++++---
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 32 +++++++++++++++++--
+ .../com/headunit/launcher/car/CarNav.kt       |  1 +
+ .../headunit/launcher/ExternalLinksTest.kt    | 17 ++++++++++
+ 5 files changed, 68 insertions(+), 7 deletions(-)
+
 diff --git a/INTEGRATION.md b/INTEGRATION.md
-index 0005e4138..7dc48d38d 100644
+index 0005e413..7dc48d38 100644
 --- a/INTEGRATION.md
 +++ b/INTEGRATION.md
 @@ -52,6 +52,17 @@ val uri = Uri.parse("geo:0,0?q=51.5007,-0.1246(Westminster)&intent=add_a_stop")
@@ -26,7 +35,7 @@ index 0005e4138..7dc48d38d 100644
  
  - `android.intent.action.NAVIGATE` with a `geo:` link (what Google Assistant and Gemini send).
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
-index fc99e47eb..3a6a9b69f 100644
+index fc99e47e..3a6a9b69 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
 @@ -7,7 +7,8 @@ import java.net.URLDecoder
@@ -60,10 +69,45 @@ index fc99e47eb..3a6a9b69f 100644
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 0d0870b74..16b462c31 100644
+index 0d0870b7..1a1ead20 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -5256,9 +5256,31 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -309,6 +309,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     class PlannedTrip(val dest: Place, val arriveBy: Long, val leaveBy: Long)
+     var planned by mutableStateOf<PlannedTrip?>(null)
+     private var plannedJob: Job? = null
++    /** The route being planned right now ([startRoute]), so a hands-free link can call it off. */
++    private var routeJob: Job? = null
+     /** A good place to fill up on a long trip (cheapest around the middle of the route, or the quickest detour). */
+     var fuelSuggestion by mutableStateOf<Nearby?>(null)
+     private var wrongCount = 0
+@@ -3747,7 +3749,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val from = fix?.pos ?: map.center() ?: return
+         if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
+         busy = true
+-        scope.launch {
++        routeJob = scope.launch {
+             try {
+                 val departMs = if (departInMin > 0) System.currentTimeMillis() + departInMin * 60_000L else 0L
+                 var usedOffline = false
+@@ -3824,6 +3826,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 // changing stops while already driving carries straight on, without the route options in between
+                 // (and Settings › My routes › Start on it: straight onto your own route)
+                 if (startNow || (mineRs.isNotEmpty() && myMode == "start")) beginNavigation()
++            } catch (e: kotlinx.coroutines.CancellationException) { throw e
+             } catch (e: Exception) {
+                 val m = e.message ?: ""
+                 if (m.contains("signal")) {
+@@ -3834,7 +3837,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                         else L.t("No signal: this route will start by itself as soon as there is a connection"), 6000)
+                     if (waitingFor !== to) waitForSignal(to, departInMin, keepVia)
+                 } else toast(L.t("Route failed: {0}", m), 6000)
+-            } finally { busy = false }
++            } finally { if (routeJob === coroutineContext[Job]) busy = false }
+         }
+     }
+ 
+@@ -5256,9 +5259,34 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      /** Not a rest stop, picnic or play area, lay-by or car park (by its name, for search services that don't say which it is). */
      private val notServices = Regex("apartment|flats|residen|picnic|play|rest ?area|rest stop|lay-?by|toilet|viewpoint|car ?park|parking|rastplatz|parkplatz|aire de repos|aire de pique|area di sosta|área de descanso|rustplaats|parkeerplaats", RegexOption.IGNORE_CASE)
  
@@ -72,15 +116,18 @@ index 0d0870b74..16b462c31 100644
 +     * isn't one. The other screen (phone or car) follows through [RouteSync].
 +     */
 +    fun handsFree(t: SharedTarget): Boolean {
-+        if (t.stop) { if (route != null || dest != null || busy) endRoute(); return true }
-+        if (!t.startNow) return false
++        if (!t.stop && !t.startNow) return false
++        // (a route still being looked up or planned would otherwise start by itself after a stop, or over a newer destination)
++        val planning = routeJob?.isActive == true
++        if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
++        if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
 +        fun go(p: Place) { if (driving()) endRoute(); startRoute(p, startNow = true) }
 +        val q = t.query?.trim().orEmpty()
 +        val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
 +        when {
 +            t.pos != null -> go(Place(t.name, "Shared from another app", t.pos))
 +            saved != null -> go(saved)
-+            q.isNotEmpty() -> scope.launch {
++            q.isNotEmpty() -> routeJob = scope.launch {
 +                val p = try { findPlaces(q).firstOrNull() } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
 +                if (p == null) toast(L.t("Couldn't find {0}", q), 4000) else go(p)
 +            }
@@ -96,7 +143,7 @@ index 0d0870b74..16b462c31 100644
          if (p != null) {
              val pl = Place(t.name, "Shared from another app", p)
 diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
-index 6ec9232ca..dce5cc633 100644
+index 6ec9232c..dce5cc63 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
 @@ -208,6 +208,7 @@ class CarNavSession : Session() {
@@ -108,7 +155,7 @@ index 6ec9232ca..dce5cc633 100644
                  val q = t?.query?.trim().orEmpty()
                  val asStop = t?.addStop == true && e.driving()
 diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
-index 0d54f97cb..4c0435ae8 100644
+index 0d54f97c..4c0435ae 100644
 --- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
 +++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
 @@ -33,4 +33,21 @@ class ExternalLinksTest {
@@ -133,3 +180,6 @@ index 0d54f97cb..4c0435ae8 100644
 +        assertFalse(ExternalLinks.parse("geo:0,0?q=Googleplex")!!.stop)
 +    }
  }
+-- 
+2.56.1
+
