@@ -27,3 +27,5 @@ patches:
     why: The user wants to navigate to people by name, and upstream's search only knows places and addresses.
   - file: 0010-choose-what-to-avoid-for-one-trip.patch
     why: The user wants to choose for a single trip whether to avoid motorways, tolls and ferries, also on the way, without changing the settings for every trip.
+  - file: 0011-change-almost-any-setting-for-one-trip.patch
+    why: Home Assistant should be able to change settings for a single trip, without changing the saved ones and having to put them back afterwards.
