@@ -1,4 +1,4 @@
-From e0877ec9f32b3e778124bcefe00e7d1112a3273b Mon Sep 17 00:00:00 2001
+From b50668cfd85e93549042f081be5dadb10b1b2ae8 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 16:58:11 +0100
 Subject: [PATCH] feat: draw the route after the next stop faint
@@ -126,10 +126,10 @@ index c5f6ee7e..9145f737 100644
      /** Move a route-related point onto the nearby lane-shift polyline, using the existing 10 m tolerance. */
      fun shiftPoint(point: LL, shift: List<LL>): LL {
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 93952264..00bad163 100644
+index a84bb92d..d9857ace 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -4054,7 +4054,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4065,7 +4065,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // (walking or cycling chosen on the route choice: its own line shows, not the driving ones)
          if (tripMode != "drive") { hideDriveLines(); return }
          try { pushJams() } catch (e: Exception) { }
@@ -138,7 +138,7 @@ index 93952264..00bad163 100644
          map.setStopFlags(via.map { it.pos }); map.setStopPins(via.map { it.pos to it.name })
          map.setTunnels(r.tunnels.map { (a, b) -> slice(r, a, b) })
          drawBends(r)
-@@ -6064,13 +6064,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6071,13 +6071,14 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // while the map follows you, only a window of the route is drawn (cheap to redraw); once you move or zoom the map yourself,
          // the whole rest of the route is drawn, so zooming out shows all of it (it used to stop a few miles ahead)
          val wantWhole = !following
@@ -156,7 +156,7 @@ index 93952264..00bad163 100644
          }
          // off the route, the distance along it stays where you left it (until the new route comes) instead of following the nearest bit
          val guideProg = if (onR) gProg else if (!jump && s.dist <= offLim) s.progress else if (trustProg >= 0.0) trustProg else s.progress
-@@ -7953,7 +7954,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7960,7 +7961,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (route !== cur || previewing || list.isEmpty()) return@launch
              liveAlts = list
              // the plain grey lines make way for the ones with cards
@@ -165,7 +165,7 @@ index 93952264..00bad163 100644
              map.setStopFlags(via.map { it.pos }); map.setStopPins(via.map { it.pos to it.name })
              map.setTunnels(cur.tunnels.map { (a, b) -> slice(r = cur, a = a, b = b) })
              map.setLiveAlts(list.map { it.line() }, list.map { it.bubble }, list.map { it.diffMin }, list.map { it.traffic }); syncPicked()
-@@ -7997,6 +7998,18 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8004,6 +8005,18 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          return offs
      }
  

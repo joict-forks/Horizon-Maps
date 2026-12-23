@@ -1,4 +1,4 @@
-From 67fa90165522c0733cdf64085acd73fff6f27123 Mon Sep 17 00:00:00 2001
+From 3aa54847eaa781463aef89fc7d2ad9b337808694 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 17:58:03 +0100
 Subject: [PATCH] fix: don't start a trip from a rough position
@@ -22,7 +22,7 @@ Claude-Session: https://claude.ai/code/session_01NfuJdjmcpopbGxeh4M2qcH
  create mode 100644 app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 00bad163..fa0a7ee4 100644
+index d9857ace..e8f38c90 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -1641,6 +1641,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
@@ -93,7 +93,7 @@ index 00bad163..fa0a7ee4 100644
          val cur = LL(l.latitude, l.longitude)
          var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
          if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
-@@ -3857,6 +3872,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3868,6 +3883,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (!keepVia) via = stops
          if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); dropTripSettings(); return }
          val from = fix?.pos ?: map.center() ?: run { dropTripSettings(); return }
@@ -101,7 +101,7 @@ index 00bad163..fa0a7ee4 100644
          if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
          busy = true
          routeJob = scope.launch {
-@@ -5671,15 +5687,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5678,15 +5694,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val f = fix ?: return
          // in a tunnel (no fix for a while) the arrow keeps going along the route at the last speed for up to two minutes,
          // instead of stopping and then jumping when the signal comes back
@@ -121,7 +121,7 @@ index 00bad163..fa0a7ee4 100644
          val drMax = when {
              tunHere != null -> (((tunHere.second - mProg) / maxOf(spdEst, 3.0)) + 60.0).coerceIn(120.0, 1200.0)
              mSpeed > 12.0 -> 300.0
-@@ -6041,11 +6059,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6048,11 +6066,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          }
          // (not while standing still off the road, in a driveway or a car park: the new route starts on the road, you're still off it,
          // and it re-planned about every 5 s for as long as you stood there, stingone #463)
@@ -135,7 +135,7 @@ index 00bad163..fa0a7ee4 100644
              }
          } else if (wrongWay && newFix) {
              if (System.currentTimeMillis() - lastReroute > 12_000L) { offCount += 2; if (offCount >= 3) reroute() else startPreReroute() }
-@@ -6054,6 +6072,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6061,6 +6079,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              offCount += 2
              if (offCount >= 3) reroute() else startPreReroute()
          } else if (gpsReliableForReroute && newFix) {
