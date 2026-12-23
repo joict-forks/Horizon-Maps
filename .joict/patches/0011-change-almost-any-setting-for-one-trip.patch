@@ -1,4 +1,4 @@
-From db17f025b181b63c51b72928cf342b85063dddaf Mon Sep 17 00:00:00 2001
+From c092ff7b85c5bd1fb34ff07d7c18cf1903069a4c Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 15:27:13 +0100
 Subject: [PATCH] feat: change almost any setting for one trip
@@ -59,7 +59,7 @@ index c1dbb2c6..10198eb1 100644
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 6bcf1a69..f89d42e7 100644
+index 8e59d910..96c9a525 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -50,6 +50,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
@@ -259,7 +259,7 @@ index 6bcf1a69..f89d42e7 100644
          val q = t.query?.trim().orEmpty()
          val saved = if (q.equals("home", true) || q.equals("work", true)) places.slot(q.lowercase()) else null
          when {
-@@ -7766,7 +7821,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7767,7 +7822,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
      private var lastBeat = 0L
  
      /** "Not now" on the offer to carry on: it's forgotten. */
@@ -268,7 +268,7 @@ index 6bcf1a69..f89d42e7 100644
  
      /** A trip ended by itself while you were stopped part way (see onPosition): kept as paused, to offer for 3 hours (#pc4096). */
      private fun keepPaused(saved: String) {
-@@ -7785,7 +7840,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7786,7 +7841,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val d = dest ?: return
          try {
              val o = org.json.JSONObject(prefs.s(PreferenceKeys.RESUME, "{}"))

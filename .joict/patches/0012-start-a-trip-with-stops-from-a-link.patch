@@ -1,4 +1,4 @@
-From 24c894cfefc5920ccbbbe99fa263b0ac8379c82c Mon Sep 17 00:00:00 2001
+From 413125b2ac7e111fe10dd953f5ce617eb3a23cdb Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 15:41:01 +0100
 Subject: [PATCH] feat: start a trip with stops from a link
@@ -70,7 +70,7 @@ index 10198eb1..d728db40 100644
          if (lower.startsWith("google.navigation:")) {
              val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
-index d5bd2d96..e1b55cf7 100644
+index 48dca474..65649bbb 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
 @@ -26,7 +26,9 @@ data class Step(val off: Double, val maneuver: String, val street: String, val m
@@ -84,7 +84,7 @@ index d5bd2d96..e1b55cf7 100644
      /** "28 wrengardens" for "28 Wren Gardens, Alder Holt": the house number and street, to tell one address from two. Blank when not an address. */
      // (worked out once per place: search results are compared with each other many times as you type)
      val addressKey: String by lazy {
-@@ -295,7 +297,7 @@ object TomTomRest {
+@@ -298,7 +300,7 @@ object TomTomRest {
                  if (!onStreet || ep.optString("type") == "main") { at = LL(la, lo); onStreet = true }
                  if (ep.optString("type") == "main") break
              }
@@ -94,7 +94,7 @@ index d5bd2d96..e1b55cf7 100644
          }
      }
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index f89d42e7..9010bb0d 100644
+index 96c9a525..93952264 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -30,6 +30,9 @@ import kotlin.math.hypot
@@ -195,7 +195,7 @@ index f89d42e7..9010bb0d 100644
                  if (p == null) toast(L.t("Couldn't find {0}", q), 4000) else go(p)
              }
          }
-@@ -8233,7 +8260,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8234,7 +8261,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          }
          val atDoor = f0 != null && dNow != null && Geo.dist(f0.pos, dNow.pos) < 40.0 && f0.speed <= 1.5 && simMode == 0
          if (!atDoor) atDoorSince = 0L else if (atDoorSince == 0L) atDoorSince = nowP
