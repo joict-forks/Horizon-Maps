@@ -1,0 +1,53 @@
+From b9a5bc8c43cad5aa4eaf2bcf4d685864aae6d6bb Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 21:45:13 +0100
+Subject: [PATCH] feat: keep the turn card from flashing before a turn
+
+It still grows a little and glows as the turn comes up.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/ui/ImmersiveNav.kt     | 16 +---------------
+ 1 file changed, 1 insertion(+), 15 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 9ba7e0cb..3c08d72b 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -1996,14 +1996,11 @@ internal fun ImmTurnCard(
+     // distance's unit smaller than its number
+     val rich = LocalVw.current.rich
+     val frac = ((450.0 - t.dist) / 450.0).coerceIn(0.0, 1.0).toFloat()
+-    // living card: it grows a touch and starts to glow as the turn comes up, and pulses in the last 80 m
++    // living card: it grows a touch and starts to glow as the turn comes up
+     val alive = engine.prefs.b(PreferenceKeys.LIVECARD, true)
+     val near = alive && t.dist < 300.0
+     val grow by androidx.compose.animation.core.animateFloatAsState(if (near) 1f + 0.035f * frac else 1f, androidx.compose.animation.core.tween(400), label = "grow")
+     val glow by androidx.compose.animation.core.animateFloatAsState(if (near) (0.25f + 0.55f * frac) else 0f, androidx.compose.animation.core.tween(500), label = "glow")
+-    // only runs in the last 80 m, so the screen isn't redrawn constantly the rest of the time
+-    // read only while drawing, so the pulse repaints the card without recomposing it 60 times a second
+-    val pulse = rememberPulse(alive && t.dist < 80.0, 650)
+     val glowCol = Color(0xFF7FFFE6)
+     // Settings › sizes › Turn arrow size and Turn card height (ZarulOfficial #317): the arrow on its own, and how much room there
+     // is above and below the writing (70% is a tight card, 130% a roomy one)
+@@ -2029,17 +2026,6 @@ internal fun ImmTurnCard(
+             .background(androidx.compose.ui.graphics.lerp(Teal, Color(0xFF14C9A6), 0.35f * glow))
+             // (Horizon: a flat card, as Mapbox's navigation demo has it; the edge only shows as the turn comes up)
+             .border(if (rich) 1.dp else 1.5.dp, Color.White.copy(alpha = (if (rich) 0f else 0.18f) + 0.25f * glow), shape)
+-            .drawWithContent {
+-                drawContent()
+-                val pv = pulse.value
+-                if (pv > 0.01f) {
+-                    drawRect(Color.White.copy(alpha = 0.10f * pv))
+-                    val sw = (1.5f + 1.5f * pv) * density
+-                    drawRoundRect(Color.White.copy(alpha = 0.45f * glow * pv), topLeft = Offset(sw / 2, sw / 2),
+-                        size = androidx.compose.ui.geometry.Size(size.width - sw, size.height - sw),
+-                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(24.dp.toPx()), style = androidx.compose.ui.graphics.drawscope.Stroke(sw))
+-                }
+-            }
+             .animateContentSize()
+             // tap for the list of every turn on the route
+             .clickable { engine.itineraryOpen = true },
+-- 
+2.56.1
+

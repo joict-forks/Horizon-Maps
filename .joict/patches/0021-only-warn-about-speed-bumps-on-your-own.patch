@@ -1,0 +1,174 @@
+From 058c482fef07667356e2ed2050c5c06a781da0c0 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 22:21:07 +0100
+Subject: [PATCH] fix: only warn about speed bumps on your own road
+
+The search took every speed bump within reach of the route, so bumps on
+the service road beside it were shown and beeped for too. The bump's own
+road now has to run along the route, with no other such road closer.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/RouteExtras.kt      | 68 +++++++++++++++++--
+ .../headunit/launcher/SpeedBumpRoadTest.kt    | 39 +++++++++++
+ 2 files changed, 102 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/SpeedBumpRoadTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteExtras.kt b/app/src/main/kotlin/com/headunit/launcher/RouteExtras.kt
+index e60d7f65..70501d4f 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteExtras.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteExtras.kt
+@@ -253,8 +253,10 @@ object RouteExtras {
+         val bbox = String.format(java.util.Locale.US, "%.5f,%.5f,%.5f,%.5f", minLat - 0.01, minLon - 0.015, maxLat + 0.01, maxLon + 0.015)
+         val pl = poly(line)
+         val q = "[out:json][timeout:30];" +
+-            "(node(around:18,$pl)[\"traffic_calming\"~\"^(bump|hump|table|cushion)$\"];" +
+-            "node(around:90,$pl)[\"amenity\"=\"school\"];way(around:90,$pl)[\"amenity\"=\"school\"];)->.a;.a out center tags 300;" +
++            "node(around:18,$pl)[\"traffic_calming\"~\"^(bump|hump|table|cushion)$\"]->.b;.b out tags center 300;" +
++            // the roads at each bump, to tell a bump on your road from one on the service road beside it
++            "way(around.b:30)[\"highway\"~\"$BUMP_ROADS\"];out body geom 900;" +
++            "(node(around:90,$pl)[\"amenity\"=\"school\"];way(around:90,$pl)[\"amenity\"=\"school\"];)->.a;.a out center tags 300;" +
+             "(node(around:15,$pl)[\"highway\"=\"crossing\"][\"crossing\"~\"^(zebra|marked|traffic_signals|uncontrolled|pelican|toucan|puffin|pegasus)$\"];node(around:15,$pl)[\"highway\"=\"crossing\"][\"crossing:markings\"=\"zebra\"];node(around:15,$pl)[\"highway\"=\"crossing\"][\"crossing_ref\"=\"zebra\"];)->.c;.c out body 400;" +
+             "node(around:15,$pl)[\"highway\"~\"^(stop|give_way)$\"]->.s;.s out body 300;way(bn.s)[\"highway\"]->.sw;.sw out body geom 600;" +
+             "(node(around:12,$pl)[\"railway\"=\"level_crossing\"];node(around:12,$pl)[\"ford\"=\"yes\"];way(around:12,$pl)[\"ford\"=\"yes\"];)->.f;.f out center tags 200;" +
+@@ -268,14 +270,16 @@ object RouteExtras {
+         val nodes = HashMap<Long, LL>()
+         val rels = ArrayList<JSONObject>()
+         // STOP and Give Way signs share the same road/direction check, so side-road signs are not shown on this route.
+-        val signWays = ArrayList<JSONObject>()
++        // (by id: a road can come both with a sign and with a bump, and must count once)
++        val roads = LinkedHashMap<Long, JSONObject>()
++        val bumps = ArrayList<Triple<Long, LL, String>>()
+         val signs = ArrayList<Triple<Long, LL, JSONObject>>()
+         for (i in 0 until els.length()) {
+             val e = els.getJSONObject(i)
+             when (e.optString("type")) {
+                 "relation" -> rels += e
+                 "way" -> {
+-                    if (e.has("geometry") && e.has("nodes")) signWays += e
++                    if (e.has("geometry") && e.has("nodes")) roads[e.optLong("id")] = e
+                     // (a box junction drawn as an area comes with just its middle, #603)
+                     else if (e.optJSONObject("tags")?.optString("junction") == "yellow_box") {
+                         val c = e.optJSONObject("center")
+@@ -295,11 +299,14 @@ object RouteExtras {
+                         val crossing = if (isZebra(t)) "zebra" else t.optString("crossing").ifBlank { markings }
+                         pois += RoutePoi("crossing", crossing, pos)
+                     }
+-                    else if (t.has("traffic_calming")) pois += RoutePoi("bump", t.optString("traffic_calming"), pos)
++                    else if (t.has("traffic_calming")) bumps += Triple(e.optLong("id"), pos, t.optString("traffic_calming"))
+                     else if (t.optString("amenity") == "school") pois += RoutePoi("school", t.optString("name").ifBlank { "School" }, pos)
+                 }
+             }
+         }
++        val signWays = roads.values.toList()
++        val bumpRoads = if (bumps.isEmpty()) emptyList() else signWays.mapNotNull { try { bumpRoad(it) } catch (x: Exception) { null } }
++        for ((id, pos, kind) in bumps) if (bumpOnRoute(id, pos, bumpRoads, line)) pois += RoutePoi("bump", kind, pos)
+         // #280: missing or malformed road geometry is not evidence that a sign controls this route.
+         for ((id, pos, t) in signs) if (try { stopForRoute(id, pos, t, signWays, line) } catch (x: Exception) { false }) {
+             if (t.optString("highway") == "give_way") pois += RoutePoi("give_way", "Give Way", pos)
+@@ -308,6 +315,57 @@ object RouteExtras {
+         return pois to parseAvgs(rels, nodes)
+     }
+ 
++    /** Roads a car or motorcycle rides on: a bump on a cycle path or footway is never yours. */
++    private const val BUMP_ROADS = "^(motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service|road|busway|track)(_link)?$"
++    private val bumpRoadKinds = Regex(BUMP_ROADS)
++
++    /** A road near a speed bump: the ids of its points, and where they are. */
++    internal class BumpRoad(val nodes: List<Long>, val pts: List<LL>)
++
++    private fun bumpRoad(w: JSONObject): BumpRoad? {
++        if (!bumpRoadKinds.matches(w.optJSONObject("tags")?.optString("highway").orEmpty())) return null
++        val ids = w.getJSONArray("nodes"); val g = w.getJSONArray("geometry")
++        if (g.length() < 2 || g.length() != ids.length()) return null
++        return BumpRoad(List(ids.length()) { ids.getLong(it) }, List(g.length()) { k -> g.getJSONObject(k).let { LL(it.getDouble("lat"), it.getDouble("lon")) } })
++    }
++
++    /**
++     * Whether a speed bump is on the road the route takes. The service roads and the other carriageway beside a main road are within
++     * reach of the route too, and run the same way. So the bump's own road must run along the route there, and no other road that
++     * does may be clearly closer to it.
++     */
++    internal fun bumpOnRoute(id: Long, pos: LL, roads: List<BumpRoad>, line: List<LL>): Boolean {
++        val on = nearest(pos, line) ?: return false
++        var own = Double.MAX_VALUE; var other = Double.MAX_VALUE
++        for (w in roads) {
++            val n = nearest(on.at, w.pts) ?: continue
++            val diff = abs(((n.bearing - on.bearing + 540.0) % 360.0) - 180.0)
++            if (diff > 40.0 && diff < 140.0) continue
++            if (id in w.nodes) own = min(own, n.dist) else other = min(other, n.dist)
++        }
++        return own != Double.MAX_VALUE && own <= other + 1.0
++    }
++
++    private class Near(val at: LL, val dist: Double, val bearing: Double)
++
++    /** The closest point of a line to a place, how far off it is (m), and which way the line runs there. */
++    private fun nearest(pos: LL, line: List<LL>): Near? {
++        val ky = 111_195.0; val kx = ky * cos(Math.toRadians(pos.lat))
++        var best = Double.MAX_VALUE; var bi = -1; var bt = 0.0
++        for (i in 0 until line.size - 1) {
++            val ax = (line[i].lon - pos.lon) * kx; val ay = (line[i].lat - pos.lat) * ky
++            val dx = (line[i + 1].lon - line[i].lon) * kx; val dy = (line[i + 1].lat - line[i].lat) * ky
++            val l2 = dx * dx + dy * dy
++            if (l2 < 0.01) continue
++            val t = (-(ax * dx + ay * dy) / l2).coerceIn(0.0, 1.0)
++            val d = hypot(ax + t * dx, ay + t * dy)
++            if (d < best) { best = d; bi = i; bt = t }
++        }
++        if (bi < 0) return null
++        val a = line[bi]; val b = line[bi + 1]
++        return Near(LL(a.lat + (b.lat - a.lat) * bt, a.lon + (b.lon - a.lon) * bt), best, Geo.bearing(a, b))
++    }
++
+     /**
+      * Whether a stop sign is for you, not for a side road you pass (dubrava4ever, #178). A sign on a side street a few metres
+      * before it meets your road was within reach of the route, so it warned. It's kept only when the road it's on runs the same
+diff --git a/app/src/test/kotlin/com/headunit/launcher/SpeedBumpRoadTest.kt b/app/src/test/kotlin/com/headunit/launcher/SpeedBumpRoadTest.kt
+new file mode 100644
+index 00000000..dd1263d4
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/SpeedBumpRoadTest.kt
+@@ -0,0 +1,39 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class SpeedBumpRoadTest {
++    // places in metres east and north of a spot in Utrecht
++    private fun at(east: Double, north: Double) = LL(52.08 + north / 111_195.0, 5.10 + east / (111_195.0 * Math.cos(Math.toRadians(52.08))))
++    private fun road(east: Double, vararg ids: Long) =
++        RouteExtras.BumpRoad(ids.toList(), ids.indices.map { at(east, it * 50.0 - 50.0) })
++
++    private val route = listOf(at(0.0, -300.0), at(0.0, 300.0))
++    private val main = road(2.0, 1, 2, 3)
++    private val service = road(13.0, 11, 12, 13)
++
++    @Test fun bumpOnTheRoadOfTheRouteCounts() =
++        assertTrue(RouteExtras.bumpOnRoute(2, at(2.0, 0.0), listOf(main, service), route))
++
++    @Test fun bumpOnTheServiceRoadBesideItDoesNot() =
++        assertFalse(RouteExtras.bumpOnRoute(12, at(13.0, 0.0), listOf(main, service), route))
++
++    @Test fun bumpOnTheServiceRoadCountsWhenTheRouteTakesIt() =
++        assertTrue(RouteExtras.bumpOnRoute(12, at(13.0, 0.0), listOf(main, service), listOf(at(12.0, -300.0), at(12.0, 300.0))))
++
++    @Test fun bumpOnASideStreetDoesNot() {
++        val side = RouteExtras.BumpRoad(listOf(2, 21, 22), listOf(at(2.0, 0.0), at(10.0, 0.0), at(60.0, 0.0)))
++        assertFalse(RouteExtras.bumpOnRoute(21, at(10.0, 0.0), listOf(main, side), route))
++    }
++
++    @Test fun bumpWhereTwoPartsOfTheSameRoadMeetCounts() {
++        val before = RouteExtras.BumpRoad(listOf(1, 2), listOf(at(2.0, -50.0), at(2.0, 0.0)))
++        val after = RouteExtras.BumpRoad(listOf(2, 3), listOf(at(2.0, 0.0), at(2.0, 50.0)))
++        assertTrue(RouteExtras.bumpOnRoute(2, at(2.0, 0.0), listOf(before, after), route))
++    }
++
++    @Test fun bumpWithoutAKnownRoadDoesNot() =
++        assertFalse(RouteExtras.bumpOnRoute(99, at(4.0, 0.0), listOf(main), route))
++}
+-- 
+2.56.1
+

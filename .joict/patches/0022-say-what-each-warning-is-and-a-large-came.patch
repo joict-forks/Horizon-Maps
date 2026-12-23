@@ -1,0 +1,505 @@
+From d02cb2c1485954350b092ecbdf0961cc2152fc21 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 22:30:50 +0100
+Subject: [PATCH] feat: say what each warning is, and a large camera card
+
+A beep alone didn't tell what it was for. Speeding, speed bumps, stop
+signs, sharp bends, average speed checks and reports are now spoken, each
+with its own choice of voice, chime, both or screen only. The camera card
+is large, and red until you've slowed down when you're over the limit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../main/kotlin/com/headunit/launcher/I18n.kt |  4 +
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 79 +++++++++++++------
+ .../kotlin/com/headunit/launcher/Prefs.kt     | 11 ++-
+ .../com/headunit/launcher/TripSettings.kt     |  8 +-
+ .../kotlin/com/headunit/launcher/ui/Alerts.kt | 26 +++++-
+ .../com/headunit/launcher/ui/CarOverlay.kt    |  7 +-
+ .../com/headunit/launcher/ui/ImmersiveNav.kt  |  5 +-
+ .../headunit/launcher/ui/SettingsScreen.kt    | 19 ++++-
+ .../headunit/launcher/RecordedVoiceTest.kt    | 16 ++++
+ 9 files changed, 142 insertions(+), 33 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/I18n.kt b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+index ea8cd25f..87bfd620 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/I18n.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+@@ -1044,6 +1044,9 @@ object L {
+         "Stop sign ahead" to listOf("Stopbord verderop", "Stoppschild voraus", "Stop à l'approche", "Señal de stop más adelante"),
+         "Ford ahead: the road may be flooded" to listOf("Doorwaadbare plaats verderop: de weg kan onder water staan", "Furt voraus: die Straße kann überflutet sein", "Gué à l'approche : la route peut être inondée", "Vado más adelante: la carretera puede estar inundada"),
+         "Speed bump ahead" to listOf("Verkeersdrempel verderop", "Bodenwelle voraus", "Ralentisseur à l'approche", "Badén más adelante"),
++        "Sharp bend ahead" to listOf("Scherpe bocht verderop", "Scharfe Kurve voraus", "Virage serré à l'approche", "Curva cerrada más adelante"),
++        "Large camera card" to listOf("Grote flitserkaart", "Große Blitzerkarte", "Grande carte radar", "Tarjeta de radar grande"),
++        "When speeding" to listOf("Bij te hard rijden", "Bei zu hohem Tempo", "En excès de vitesse", "Al ir demasiado rápido"),
+         "School ahead: {0}" to listOf("School verderop: {0}", "Schule voraus: {0}", "École à l'approche : {0}", "Colegio más adelante: {0}"),
+         "You are in {0}" to listOf("U bent in {0}", "Sie sind in {0}", "Vous êtes dans {0}", "Está en {0}"),
+         "Entering {0} in {1}" to listOf("Over {1} rijdt u {0} binnen", "Einfahrt in {0} in {1}", "Entrée dans {0} dans {1}", "Entrada en {0} en {1}"),
+@@ -2829,6 +2832,7 @@ object L {
+         "Stop sign ahead" to listOf("Stop più avanti", "Sinal de stop à frente", "Znak stop przed tobą"),
+         "Ford ahead: the road may be flooded" to listOf("Guado più avanti: la strada potrebbe essere allagata", "Vau à frente: a estrada pode estar inundada", "Bród przed tobą: droga może być zalana"),
+         "Speed bump ahead" to listOf("Dosso più avanti", "Lomba à frente", "Próg zwalniający przed tobą"),
++        "Sharp bend ahead" to listOf("Curva stretta più avanti", "Curva apertada à frente", "Ostry zakręt przed tobą"),
+         "School ahead: {0}" to listOf("Scuola più avanti: {0}", "Escola à frente: {0}", "Szkoła przed tobą: {0}"),
+         "You are in {0}" to listOf("Sei in {0}", "Está em {0}", "Jesteś w strefie {0}"),
+         "Entering {0} in {1}" to listOf("Ingresso in {0} tra {1}", "Entrada em {0} daqui a {1}", "Wjazd do {0} za {1}"),
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index c6265206..c2103302 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -32,6 +32,8 @@ import kotlin.math.min
+ 
+ /** As many stops as the stops panel takes. */
+ private const val MAX_LINK_STOPS = 8
++/** A camera that was last ahead this long ago is announced again: you're coming up to it a second time. */
++private const val CAM_AGAIN_MS = 3 * 60_000L
+ 
+ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding) : LocationListener {
+     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+@@ -169,6 +171,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var limitOkPos: LL? = null
+     private var limitFails = 0
+     var cameraDist by mutableStateOf<Int?>(null)
++    /** Over the speed limit on the way to a camera. */
++    var cameraOver by mutableStateOf(false)
++    private var camCardHeld = false
+     /** The camera ahead checks traffic lights rather than speed (GitHub #529). */
+     var cameraRed by mutableStateOf(false)
+     var incidentAhead by mutableStateOf<IncidentAhead?>(null)
+@@ -774,6 +779,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private var camPos: LL? = null
+     private var cameras: List<LL> = emptyList()
+     private val camAlerted = HashSet<LL>()
++    /** When each announced camera was last ahead: one you come up to again later is announced again. */
++    private val camAheadAt = HashMap<LL, Long>()
+     /** Cameras already given the second, close-up beep (just before you pass them, GitHub #268). */
+     private val camNearBeeped = HashSet<LL>()
+     private var drove = false
+@@ -1900,6 +1907,20 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         guidanceBeep(tone == android.media.ToneGenerator.TONE_PROP_BEEP2)
+     }
+ 
++    /** "Slow down", with the camera it's for when one is ahead. */
++    private fun slowDown(): String {
++        val why = if (cameraDist == null || !camerasOn() || prefs.s(PreferenceKeys.CAM_HOW, "voice").let { it != "voice" && it != "both" }) "" else
++            L.t(if (cameraRed) "Red-light camera ahead" else "Speed camera ahead") + ". "
++        return why + L.t("Slow down")
++    }
++
++    /** Warns the way chosen for it in Settings > Alerts: the voice says what it is, a chime, both, or neither. */
++    private fun warn(key: String, text: String, tone: Int = android.media.ToneGenerator.TONE_PROP_PROMPT) {
++        val how = prefs.s(key, "voice")
++        if (how == "both" || how == "chime") chime(tone)
++        if (how == "both" || how == "voice") speak(text, true)
++    }
++
+     /** The over-the-limit and top-speed alert, in the sound chosen in Settings › Alerts › Speed alert sound (ILDEMONICO, #335). */
+     private fun speedChime() {
+         if (soundMode == 2 || quiet() || carHiddenQuiet()) return
+@@ -4133,7 +4154,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (simMode == 0 && spd < b.mps + 1.5) continue
+             sharpWarned += i
+             val sp = if (imperial) "${(Math.round(b.mps * 2.23694 / 5.0) * 5).coerceAtLeast(10)} mph" else "${(Math.round(b.mps * 3.6 / 10.0) * 10).coerceAtLeast(20)} km/h"
+-            chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
++            warn(PreferenceKeys.BEND_HOW, L.t("Sharp bend ahead"))
+             // stays up until you're through the bend (taken away below once you pass its end), not for a fixed 7 seconds: at lower
+             // speeds it went out before the bend started (desko1973, #309). 40 s at most, in case you stop on the way
+             raiseAlert(if (b.right) "bend" else "bend-l", L.t("Take it at {0}", sp), 40_000L)
+@@ -4690,9 +4711,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (lim == null || p.speed <= lim || lim != beepLim) { beepArmed = true; beepLim = lim }
+             if (over && beepArmed && soundMode != 2 && prefs.b(PreferenceKeys.LIMIT_SOUNDS, true) && now - lastBeep > 9000) {
+                 lastBeep = now; beepArmed = false
+-                speedChime()
+-                // Settings › Alerts › Say "Slow down": the words after the beep, for those who find a beep alone easy to ignore (#345)
+-                if (prefs.b(PreferenceKeys.SAY_SLOW_DOWN, false)) scope.launch { delay(450); speak(L.t("Slow down"), true) }
++                val how = prefs.s(PreferenceKeys.SPEED_HOW, "voice")
++                if (how == "both" || how == "chime") speedChime()
++                // (the words after the beep: #345)
++                if (how == "both") scope.launch { delay(450); speak(slowDown(), true) }
++                else if (how == "voice") speak(slowDown(), true)
+             }
+             // a top speed of your own (Settings › Alerts › Top speed): a beep and "Slow down" once as you reach it, again after you've
+             // dropped 5 below it, whatever the limit says
+@@ -4752,7 +4775,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         try { checkAlpr(p) } catch (e: Exception) { }
+         try { checkLorry() } catch (e: Exception) { }
+         noteCameraBan()
+-        if (!camerasOn()) { cameraDist = null; if (cameras.isNotEmpty()) { cameras = emptyList(); map.setCameras(emptyList()) }; camPos = null; return }
++        if (!camerasOn()) { cameraDist = null; cameraOver = false; if (camCardHeld) { camCardHeld = false; clearAlert("camera") }; if (cameras.isNotEmpty()) { cameras = emptyList(); map.setCameras(emptyList()) }; camPos = null; return }
+         val cp = camPos
+         if (now - camAt > 120000 && (cp == null || Geo.dist(cp, p.pos) > 2500)) {
+             camAt = now; camPos = p.pos
+@@ -4800,27 +4823,44 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             }
+         }
+         cameraDist = if (best != null) bestD.toInt() else null
++        // (over the limit itself, without the margin of the speeding alert: a camera is no place for that. A little either side,
++        // so it doesn't come and go)
++        val camLimit = speedLimit?.takeIf { !limitEstimated }
++        cameraOver = best != null && camLimit != null && p.speed > camLimit + (if (cameraOver) 0.1 else 0.6)
+         val red = best != null && Overpass.isRedLight(best)
+         if (cameraRed != red) cameraRed = red
+         if (best != null) {
+-            if (camAlerted.size > 100) camAlerted.clear()
++            if (camAlerted.size > 100) { camAlerted.clear(); camAheadAt.clear() }
++            // (it was said once for as long as the app ran, so on the way back there was only "Slow down", or nothing)
++            if (now - (camAheadAt.put(best, now) ?: now) > CAM_AGAIN_MS) { camAlerted.remove(best); camNearBeeped.remove(best) }
+             // (Settings › Alerts › Cameras: chime, voice, both or neither, and the pop-up on or off, #436)
+-            val how = prefs.s(PreferenceKeys.CAM_HOW, "both")
++            val how = prefs.s(PreferenceKeys.CAM_HOW, "voice")
++            val camVoice = how == "both" || how == "voice"
+             val camChime = how == "both" || how == "chime"
+             if (camAlerted.add(best)) {
+                 if (camChime) chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+                 val ahead = L.t(if (red) "Red-light camera ahead" else "Speed camera ahead")
+-                if (prefs.b(PreferenceKeys.CAM_POPUP, true)) raiseAlert("camera", ahead)
+-                if (how == "both" || how == "voice") speak(ahead, true)
++                if (prefs.b(PreferenceKeys.CAM_POPUP, true)) raiseAlert("camera", ahead, 7000)
++                if (camVoice) speak(if (cameraOver) ahead + ". " + L.t("Slow down") else ahead, true)
+                 // first seen already close (just joined the road): the spoken warning is enough, no beep straight after it
+                 if (bestD <= max(80.0, p.speed * 4.0)) camNearBeeped.add(best) }
+             // a second short beep just before the camera (about 4 seconds out, at least 80 m), so the first warning about 500 m
+             // ahead isn't the only one (GitHub #268). Only for cameras already announced, and only once each
+             else if (bestD <= max(80.0, p.speed * 4.0)) {
+                 if (camNearBeeped.size > 100) camNearBeeped.clear()
+-                if (camNearBeeped.add(best) && camChime) chime(android.media.ToneGenerator.TONE_PROP_BEEP2)
++                if (camNearBeeped.add(best)) {
++                    if (camChime) chime(android.media.ToneGenerator.TONE_PROP_BEEP2)
++                    if (camVoice && cameraOver) speak(slowDown(), true)
++                }
+             }
+         }
++        // over the limit on the way to a camera: the card stays until you've slowed down or passed it
++        if (best != null && cameraOver && prefs.b(PreferenceKeys.CAM_POPUP, true)) {
++            if (!camCardHeld || alert?.kind != "camera") {
++                camCardHeld = true
++                raiseAlert("camera", L.t(if (red) "Red-light camera ahead" else "Speed camera ahead"), 60_000L)
++            }
++        } else if (camCardHeld) { camCardHeld = false; clearAlert("camera") }
+     }
+ 
+     private fun trackParking(p: Fix) {
+@@ -6925,14 +6965,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         if (sharedAlerted.size > 500) sharedAlerted.clear()
+         val kind = SharedReportLogic.kindOf(r.type)
+         val text = L.t(if (r.sure) "{0} reported ahead" else "{0} reported ahead, not confirmed", L.t(reportName(kind)))
+-        chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+         val min = ((sec - r.created) / 60L).toInt().coerceAtLeast(0)
+         val ago = when { min < 1 -> L.t("just now"); min < 60 -> L.t("{0} min ago", min); else -> L.t("{0} h ago", min / 60) }
+         val from = if (r.source == "user") L.t("From another driver · {0}", ago) else ago
+         // (shown 9 s rather than 5, to leave time for the buttons; a report you've already voted on gets none)
+         raiseAlert(if (kind == "mobilecam") "camera" else if (kind == "traffic") "jam" else "report", text, 9000, force = true,
+             voteId = if (r.id in sharedVoted) "" else r.id, sub = from)
+-        speak(text, true)
++        warn(PreferenceKeys.REPORT_HOW, text)
+     }
+ 
+     /** Electric car with "Show petrol stations too" off: the Fuel button gives way to Charging (and Toilets fills the gap). */
+@@ -7094,9 +7133,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (d < 40 || d > 600) continue
+             val diff = abs(((Geo.bearing(p.pos, r.pos) - p.heading + 540.0) % 360.0) - 180.0)
+             if (diff < 50 && policeAlerted.add(r.t)) {
+-                chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+                 raiseAlert(if (r.kind == "mobilecam") "camera" else if (r.kind == "traffic") "jam" else "report", L.t("{0} reported ahead", L.t(reportName(r.kind))))
+-                speak(L.t("{0} reported ahead", L.t(reportName(r.kind))), true)
++                warn(PreferenceKeys.REPORT_HOW, L.t("{0} reported ahead", L.t(reportName(r.kind))))
+             }
+         }
+     }
+@@ -9265,9 +9303,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                     avgInId = cur.def.id; avgInRoute = r
+                     avgIn = cur; avgEnterAt = now; avgEnterProg = progress; avgOverWarned = false
+                     if (avgAlerted.add(cur.def.id)) {
+-                        chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+                         raiseAlert("avg", L.t("Average speed check for {0}", Geo.fmtDist(cur.end - progress, imperial)), 6000)
+-                        speak(L.t("Average speed check for {0}", Geo.spoken(cur.end - progress, imperial)), true)
++                        warn(PreferenceKeys.AVG_HOW, L.t("Average speed check for {0}", Geo.spoken(cur.end - progress, imperial)))
+                     }
+                 }
+                 avgLastProg = progress
+@@ -9281,8 +9318,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 val over = lim != null && secs > 15.0 && avg > lim + 0.45
+                 if (over && !avgOverWarned) {
+                     avgOverWarned = true
+-                    chime(android.media.ToneGenerator.TONE_PROP_BEEP2)
+-                    speak(L.t("Your average speed is over the limit"), true)
++                    warn(PreferenceKeys.AVG_HOW, L.t("Your average speed is over the limit"), android.media.ToneGenerator.TONE_PROP_BEEP2)
+                 } else if (!over && lim != null && avg < lim - 0.5) avgOverWarned = false
+                 // the speed you can do for the rest of the zone and still average under the limit: the time the whole zone may take
+                 // at the limit, less the time used so far, spread over what's left
+@@ -9298,9 +9334,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 avgInfo = next?.let { AvgInfo(0.0, it.def.limit ?: speedLimit, it.end - it.start, false, true, it.start - progress) }
+                 // (warned as early as a plain camera would be: at least 500 m, or about 18 seconds ahead at speed)
+                 if (next != null && next.start - progress < max(500.0, sp * 18.0) && avgAlerted.add(next.def.id)) {
+-                    chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+                     raiseAlert("avg", L.t("Average speed check ahead, {0} long", Geo.fmtDist(next.end - next.start, imperial)), 6000)
+-                    speak(L.t("Average speed check ahead"), true)
++                    warn(PreferenceKeys.AVG_HOW, L.t("Average speed check ahead"))
+                 }
+             }
+         } else if (avgInfo != null) avgInfo = null
+@@ -9335,7 +9370,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (ahead < 0.0 || ahead > max(80.0, sp * 6.0)) continue
+             val key = "stop${Math.round(h.poi.pos.lat * 1e5)},${Math.round(h.poi.pos.lon * 1e5)}"
+             if (!hzAlerted.add(key)) continue
+-            chime(android.media.ToneGenerator.TONE_PROP_ACK)
++            warn(PreferenceKeys.STOP_HOW, L.t("Stop sign ahead"), android.media.ToneGenerator.TONE_PROP_ACK)
+             raiseAlert("stop", L.t("Stop sign ahead"), 4000)
+         }
+ 
+@@ -9389,7 +9424,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             if (h.poi.kind == "bump") {
+                 if (prefs.b(PreferenceKeys.BUMPS, true) && sp > 6.7 && ahead < max(100.0, sp * 6.0) && now - lastBumpAt > 25_000L && hzAlerted.add(key)) {
+                     lastBumpAt = now
+-                    chime(android.media.ToneGenerator.TONE_PROP_ACK)
++                    warn(PreferenceKeys.BUMP_HOW, L.t("Speed bump ahead"), android.media.ToneGenerator.TONE_PROP_ACK)
+                     raiseAlert("bump", L.t("Speed bump ahead"), 5000)
+                 }
+             // (only a school close to the road: one found within 90 m, measured to the middle of its grounds, was warned about too, with
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index a30b53bb..d9a14df8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -114,6 +114,15 @@ internal object PreferenceKeys {
+     const val CAMERA_WARNINGS = "cameras"
+     /** How speed cameras are warned about (#436): "both" (chime and voice), "voice", "chime" or "silent" (the screen only). */
+     const val CAM_HOW = "camhow"
++    /** The same choice for the other warnings. A beep alone doesn't say what it's for, so they're spoken unless you choose otherwise. */
++    const val SPEED_HOW = "speedhow"
++    const val AVG_HOW = "avghow"
++    const val BUMP_HOW = "bumphow"
++    const val STOP_HOW = "stophow"
++    const val BEND_HOW = "bendhow"
++    const val REPORT_HOW = "reporthow"
++    /** The camera card: "large", "speeding" (large only when you're over the limit) or "normal". */
++    const val CAM_CARD = "camcard"
+     /** The camera banner on screen as you come up to one (#436). */
+     const val CAM_POPUP = "campopup"
+     /** Upright screen: the trip sheet is slim; these keep a part of it showing all the time (all off to start with). */
+@@ -166,8 +175,6 @@ internal object PreferenceKeys {
+     const val FLASH_OVER = "flashover"
+     /** The speed limit's beeps and voice (over the limit, and when it changes) on or off on their own, the other alerts kept (testers). */
+     const val LIMIT_SOUNDS = "limitsounds"
+-    /** Says "Slow down" after the beep for going over the limit (Dotancom #345). */
+-    const val SAY_SLOW_DOWN = "sayslowdown"
+     /** Says "Slow down" when the driver's chosen top speed is reached (#345). */
+     const val SAY_TOP_SPEED = "saytopspeed"
+     /** The sound of the over-the-limit and top-speed alerts: "double" (the usual beep), "siren" or "buzz" (ILDEMONICO, #335). */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt b/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
+index 7fd460ab..5cbead1f 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/TripSettings.kt
+@@ -144,7 +144,7 @@ class TripSetting(val key: String, val title: String, val route: Boolean = false
+             pick(PreferenceKeys.FLASH_TOWN, "Flash in towns", "5", "10", "15", "20"),
+             pick(PreferenceKeys.FLASH_OUT, "Flash outside towns", "5", "10", "15", "20"),
+             onOff(PreferenceKeys.LIMIT_SOUNDS, "Speed limit sounds"),
+-            onOff(PreferenceKeys.SAY_SLOW_DOWN, "Say \"Slow down\""),
++            pick(PreferenceKeys.SPEED_HOW, "How speeding is said", "both", "voice", "chime", "silent"),
+             pick(PreferenceKeys.SPEED_ALERT_SOUND, "Speed alert sound", "double", "siren", "buzz"),
+             number(PreferenceKeys.ALERT_TOP_SPEED, "Top speed alert", 30..200, 0),
+             onOff(PreferenceKeys.SAY_TOP_SPEED, "Say \"Slow down\" at top speed"),
+@@ -157,6 +157,12 @@ class TripSetting(val key: String, val title: String, val route: Boolean = false
+             onOff(PreferenceKeys.CAMERA_WARNINGS, "Speed cameras"),
+             pick(PreferenceKeys.CAM_HOW, "How cameras are said", "both", "voice", "chime", "silent"),
+             onOff(PreferenceKeys.CAM_POPUP, "Camera pop-up"),
++            pick(PreferenceKeys.CAM_CARD, "Camera card", "large", "speeding", "normal"),
++            pick(PreferenceKeys.AVG_HOW, "How average speed checks are said", "both", "voice", "chime", "silent"),
++            pick(PreferenceKeys.BUMP_HOW, "How speed bumps are said", "both", "voice", "chime", "silent"),
++            pick(PreferenceKeys.STOP_HOW, "How stop signs are said", "both", "voice", "chime", "silent"),
++            pick(PreferenceKeys.BEND_HOW, "How sharp bends are said", "both", "voice", "chime", "silent"),
++            pick(PreferenceKeys.REPORT_HOW, "How reports are said", "both", "voice", "chime", "silent"),
+             onOff(PreferenceKeys.AVGZONES, "Average speed checks"),
+             onOff(PreferenceKeys.ALL_POPUPS, "Other warnings as pop-ups"),
+             onOff(PreferenceKeys.INCIDENTS, "Roadworks and incidents"),
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/Alerts.kt b/app/src/main/kotlin/com/headunit/launcher/ui/Alerts.kt
+index 6d5c895e..e3f38e56 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/Alerts.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/Alerts.kt
+@@ -66,6 +66,7 @@ import androidx.compose.ui.unit.Dp
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ import com.headunit.launcher.AlertInfo
++import com.headunit.launcher.PreferenceKeys
+ import com.headunit.launcher.NavEngine
+ 
+ private fun alertColor(kind: String): Color = when (kind) {
+@@ -247,9 +248,32 @@ fun AlertSign(a: AlertInfo, size: Dp) {
+     }
+ }
+ 
++/** The camera card in large, to read at a glance while riding: what it is, how far, and in red with "Slow down" when you're over the limit. */
++@Composable
++private fun BigAlert(a: AlertInfo, modifier: Modifier, over: Boolean, dist: String?) {
++    val shape = RoundedCornerShape(26.dp)
++    val back by androidx.compose.animation.animateColorAsState(if (over) Color(0xFFC81E1E) else Color(0xF2121922), tween(250), label = "cameraCard")
++    Row(modifier.widthIn(max = 560.dp).shadow(16.dp, shape).clip(shape).background(back)
++        .border(2.dp, if (over) Color.White.copy(alpha = 0.85f) else alertColor(a.kind).copy(alpha = 0.8f), shape).padding(start = 14.dp, end = 22.dp, top = 12.dp, bottom = 12.dp),
++        verticalAlignment = Alignment.CenterVertically) {
++        AlertSign(a, 76.dp)
++        Column(Modifier.padding(start = 14.dp)) {
++            Text(a.text, color = Color.White, fontSize = 25.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis, lineHeight = 29.sp)
++            val line = listOfNotNull(dist, if (over) L.t("Slow down") else null).joinToString(" · ")
++            if (line.isNotEmpty()) Text(line, color = Color.White, fontSize = 21.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
++        }
++    }
++}
++
++/** Whether this alert is shown as the large camera card (Settings > Alerts > Cameras). */
++fun bigCameraCard(engine: NavEngine, a: AlertInfo): Boolean = a.kind == "camera" && a.voteId.isBlank() && engine.cameraDist != null &&
++    when (engine.prefs.s(PreferenceKeys.CAM_CARD, "large")) { "large" -> true; "speeding" -> engine.cameraOver; else -> false }
++
+ /** Large alert banner with a road-sign badge and a countdown bar. */
+ @Composable
+-fun AlertBanner(a: AlertInfo, modifier: Modifier = Modifier, compact: Boolean = false, car: Boolean = false, onVote: ((String, Boolean) -> Unit)? = null) {
++fun AlertBanner(a: AlertInfo, modifier: Modifier = Modifier, compact: Boolean = false, car: Boolean = false, big: Boolean = false, over: Boolean = false, dist: String? = null,
++                onVote: ((String, Boolean) -> Unit)? = null) {
++    if (big) { BigAlert(a, modifier, over, dist); return }
+     val col = alertColor(a.kind)
+     val prog = remember(a) { Animatable(1f) }
+     LaunchedEffect(a) { prog.animateTo(0f, tween(a.ms.toInt().coerceAtLeast(500), easing = LinearEasing)) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+index 9169693e..4751c718 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+@@ -686,14 +686,17 @@ private fun CarScreenBody(engine: NavEngine, a: android.graphics.Rect?, actions:
+             // (beside the turn card, from where it actually ends: it was started 42% of the way across, which a turn card of that
+             // width, set in from the edge, ran a little past, so the two overlapped)
+             else Modifier.align(Alignment.TopCenter).padding(top = top,
+-                start = if (showTurn && turnW > 0) left + with(dens) { turnW.toDp() } + 10.dp else if (guiding) maxWidth * 0.42f + left else left, end = maxOf(rightTop, maxWidth * 0.30f))
++                start = if (showTurn && turnW > 0) left + with(dens) { turnW.toDp() } + 10.dp else if (guiding) maxWidth * 0.42f + left else left,
++                // (the large camera card gets all the room beside the turn card)
++                end = if (alert != null && bigCameraCard(engine, alert)) rightTop + 10.dp else maxOf(rightTop, maxWidth * 0.30f))
+         // (only that roadworks pop-up: another one, "Road closed ahead", still shows)
+         val worksPopup = worksOnCard && alert?.kind == "incident" && alert?.text?.startsWith(L.t("Roadworks")) == true
+         AnimatedVisibility(alert != null && !altsOpen && !worksPopup, modifier = alertMod, enter = fadeIn(), exit = fadeOut()) { alert?.let { a ->
+             // (the speed limit pop-up follows Speed-limit sign size, like the sign itself: it was small on an 8-inch screen, José Antonio Arriaga)
+             val ls = if (a.kind == "limit") engine.prefs.i(PreferenceKeys.CAR_LIMIT_SIZE, 100).coerceIn(80, 170) / 100f else 1f
+             val vote = { id: String, still: Boolean -> engine.voteShared(id, still) }
+-            if (ls == 1f) AlertBanner(a, car = true, onVote = vote) else CompositionLocalProvider(LocalDensity provides Density(dens.density * ls, dens.fontScale)) { AlertBanner(a, car = true, onVote = vote) }
++            if (bigCameraCard(engine, a)) AlertBanner(a, big = true, over = engine.cameraOver, dist = engine.cameraDist?.let { Geo.fmtDist(it.toDouble(), engine.imperial) })
++            else if (ls == 1f) AlertBanner(a, car = true, onVote = vote) else CompositionLocalProvider(LocalDensity provides Density(dens.density * ls, dens.fontScale)) { AlertBanner(a, car = true, onVote = vote) }
+         } }
+ 
+         // the first report made on Android Auto: may it be shared with other drivers? (asked once, over the map)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 3c08d72b..81a929e5 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -287,7 +287,8 @@ private fun AlertPopup(engine: NavEngine, modifier: Modifier, narrow: Boolean, t
+             enter = fadeIn(tween(160)) + androidx.compose.animation.slideInVertically(tween(180)) { it / 3 },
+             exit = fadeOut(tween(160)) + androidx.compose.animation.slideOutVertically(tween(180)) { it / 3 },
+         ) {
+-            lastAlert.value?.let { a -> AlertBanner(a, modifier = Modifier.onSizeChanged { alertPx = it.height }, onVote = { id, still -> engine.voteShared(id, still) }) }
++            lastAlert.value?.let { a -> AlertBanner(a, modifier = Modifier.onSizeChanged { alertPx = it.height }, big = bigCameraCard(engine, a), over = engine.cameraOver,
++                dist = engine.cameraDist?.let { Geo.fmtDist(it.toDouble(), engine.imperial) }, onVote = { id, still -> engine.voteShared(id, still) }) }
+         }
+     }
+ }
+@@ -1004,7 +1005,7 @@ private fun MapScreen(engine: NavEngine, onSettings: () -> Unit) {
+         // speedAt follows the mirrored layout and any manual speedometer-side choice.
+         // (the popup reads the alert itself, so an alert coming or going redraws only the popup, not this whole screen)
+         // (and it stops short of the speed limit sign's corner, rather than running over the sign on a narrow screen)
+-        val keepClear = if (speedCorner > 0) speedCorner.dp + 28.dp else 0.dp
++        val keepClear = if (speedCorner > 0) speedCorner.dp + 44.dp else 0.dp
+         // (on a short screen, such as a phone in landscape, the pop-up above the trip card reached up over the turn card and its lanes:
+         // then it goes to the other side, above the speedometer, by email)
+         var popFlip by remember { mutableStateOf(false) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+index b86ad658..7c3e2740 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/SettingsScreen.kt
+@@ -591,6 +591,7 @@ private fun OnTheMapSection(prefs: Prefs, engine: NavEngine) {
+         SToggle(prefs, L.t("Zebra crossings"), "zebras", true, L.t("Crossings painted on the road, with Belisha beacons at zebras (close in): on your route, and round you in towns when there's no route"))
+         if (prefs.b("zebras", true)) SToggle(prefs, L.t("3D Belisha beacons"), PreferenceKeys.BEACONS_3D, true, L.t("Off shows the flat beacon pictures instead"))
+         SToggle(prefs, L.t("Stop signs"), PreferenceKeys.STOP_SIGNS, true, L.t("STOP and Give Way signs and yellow box junctions on your route shown on the map; a short chime before STOP signs (where OpenStreetMap has them)"), sign = "stop")
++        if (prefs.b(PreferenceKeys.STOP_SIGNS, true)) HowChoice(prefs, PreferenceKeys.STOP_HOW)
+         SToggle(prefs, L.t("Number-plate cameras"), PreferenceKeys.ALPR_CAMS, true, L.t("Flock and other automatic number-plate cameras mapped on OpenStreetMap. Shown on the map only, no alerts"))
+     }
+     SGroup(L.t("3D street furniture")) {
+@@ -954,6 +955,12 @@ private fun ZonesItem() {
+ 
+ // ------------------------------------------------------------------ Alerts
+ 
++/** How a warning is given: by voice (which says what it is), a chime, both, or on the screen only. */
++@Composable
++private fun HowChoice(prefs: Prefs, key: String, sub: String? = null) =
++    SChoice(L.t("How"), listOf("voice" to L.t("Voice only"), "both" to L.t("Chime and voice"), "chime" to L.t("Chime only"), "silent" to L.t("Screen only")),
++        prefs.s(key, "voice"), sub) { prefs.put(key, it) }
++
+ @Composable
+ private fun AlertsSection(prefs: Prefs, engine: NavEngine) {
+     SGroup(L.t("Speed")) {
+@@ -969,7 +976,7 @@ private fun AlertsSection(prefs: Prefs, engine: NavEngine) {
+             SChoice(L.t("Outside towns"), listOf("5", "10", "15", "20").map { it to it + unit }, prefs.s(PreferenceKeys.FLASH_OUT, "15")) { prefs.put(PreferenceKeys.FLASH_OUT, it) }
+         }
+         SToggle(prefs, L.t("Speed limit sounds"), PreferenceKeys.LIMIT_SOUNDS, true, L.t("The beep when you go over the limit and the beep or voice when it changes. Off keeps them quiet while cameras, hazards and other alerts still sound"))
+-        SToggle(prefs, L.t("Say \"Slow down\""), PreferenceKeys.SAY_SLOW_DOWN, false, L.t("The words \"Slow down\" after the beep when you go over the limit, instead of a beep alone"))
++        if (prefs.b(PreferenceKeys.SPEEDWARN, true) && prefs.b(PreferenceKeys.LIMIT_SOUNDS, true)) HowChoice(prefs, PreferenceKeys.SPEED_HOW, L.t("The voice says \"Slow down\", once each time you go over the limit"))
+         SChoice(L.t("Speed alert sound"), listOf("double" to L.t("Double beep"), "siren" to L.t("Siren"), "buzz" to L.t("Low buzz")), prefs.s(PreferenceKeys.SPEED_ALERT_SOUND, "double"),
+             L.t("The sound for going over the limit or the top speed, so it can't be mistaken for the camera and hazard beeps")) { prefs.put(PreferenceKeys.SPEED_ALERT_SOUND, it); engine.testSpeedAlert(it) }
+         SToggle(prefs, L.t("Speed alert in the background"), PreferenceKeys.BG_SPEED_ALERT, false, L.t("Keeps the speed alert going while another app is in front, even with no route. Uses more battery and shows a notification"))
+@@ -988,11 +995,14 @@ private fun AlertsSection(prefs: Prefs, engine: NavEngine) {
+     SGroup(L.t("Cameras")) {
+         SToggle(prefs, L.t("Speed cameras"), "cameras", true, L.t("Spoken and on-screen warnings as you come up to one"), sign = "camera")
+         // (how they're warned about: jvetsuypens, #436)
+-        if (prefs.b(PreferenceKeys.CAMERA_WARNINGS, true)) SChoice(L.t("How"), listOf("both" to L.t("Chime and voice"), "voice" to L.t("Voice only"), "chime" to L.t("Chime only"), "silent" to L.t("Screen only")),
+-            prefs.s(PreferenceKeys.CAM_HOW, "both")) { prefs.put(PreferenceKeys.CAM_HOW, it) }
++        if (prefs.b(PreferenceKeys.CAMERA_WARNINGS, true)) HowChoice(prefs, PreferenceKeys.CAM_HOW)
+         if (prefs.b(PreferenceKeys.CAMERA_WARNINGS, true)) SToggle(prefs, L.t("Camera pop-up"), PreferenceKeys.CAM_POPUP, true, L.t("The banner on screen as you come up to one. The camera badge on the map shows either way"))
++        if (prefs.b(PreferenceKeys.CAMERA_WARNINGS, true) && prefs.b(PreferenceKeys.CAM_POPUP, true)) SChoice(L.t("Large camera card"),
++            listOf("large" to L.t("Always"), "speeding" to L.t("When speeding"), "normal" to L.t("Never")), prefs.s(PreferenceKeys.CAM_CARD, "large"),
++            L.t("Over the limit it turns red and stays until you've slowed down or passed the camera")) { prefs.put(PreferenceKeys.CAM_CARD, it) }
+         if (prefs.b(PreferenceKeys.CAMERA_WARNINGS, true)) SToggle(prefs, L.t("Off where they're banned"), "cambanobey", true, L.t("France, Germany and Switzerland don't allow camera warnings, so they switch off there by themselves"))
+         SToggle(prefs, L.t("Average speed checks"), "avgzones", true, L.t("Shows your average against the limit"), sign = "avg")
++        if (prefs.b("avgzones", true)) HowChoice(prefs, PreferenceKeys.AVG_HOW)
+     }
+     SGroup(L.t("Hazards"), footer = L.t("Speed bumps, schools, level crossings and fords come from OpenStreetMap, so some may be missing.")) {
+         SToggle(prefs, L.t("Other warnings as pop-ups"), PreferenceKeys.ALL_POPUPS, false, L.t("Schools, speed bumps, average speed checks, weather and the rest. Off, only speed cameras, sharp bends and traffic jams pop up"))
+@@ -1001,7 +1011,9 @@ private fun AlertsSection(prefs: Prefs, engine: NavEngine) {
+         if (prefs.b("incidents", true)) SToggle(prefs, L.t("Police warnings"), PreferenceKeys.POLICE_WARN, true, L.t("Turn off to stop the warning line and voice for police directing traffic. They stay on the map"))
+         SToggle(prefs, L.t("Wrong-way warning"), "wrongway", true, L.t("If you turn the wrong way into a one-way street"), sign = "wrongway")
+         SToggle(prefs, L.t("Speed bumps"), "bumps", true, sign = "bump")
++        if (prefs.b("bumps", true)) HowChoice(prefs, PreferenceKeys.BUMP_HOW)
+         SToggle(prefs, L.t("Sharp bends"), PreferenceKeys.BEND_WARN, true, L.t("Bends that need slowing for are striped yellow on the route, with a warning and a comfortable speed before each"), sign = "bend")
++        if (prefs.b(PreferenceKeys.BEND_WARN, true)) HowChoice(prefs, PreferenceKeys.BEND_HOW)
+         SToggle(prefs, L.t("Schools at school-run times"), "schools", true, sign = "school")
+         SToggle(prefs, L.t("Level crossings and fords"), "railford", true, L.t("A warning sign and a spoken warning for level crossings and fords on your route"), sign = "rail")
+     }
+@@ -1012,6 +1024,7 @@ private fun AlertsSection(prefs: Prefs, engine: NavEngine) {
+     SharedReportsSettings(prefs, engine)
+     SGroup(L.t("Your reports"), footer = L.t(if (com.headunit.launcher.SharedReportSync.available) "Make a report with the orange Report button on the map. Reports fade after a few hours." else "Make a report with the orange Report button on the map. Reports stay on this unit and fade after a few hours.")) {
+         SToggle(prefs, L.t("Warn about reports ahead"), "policealerts", true)
++        if (prefs.b("policealerts", true)) HowChoice(prefs, PreferenceKeys.REPORT_HOW)
+         SItem(L.t("Reports still active"), "${engine.reportsActive().size}") { SButton(L.t("Clear"), danger = true) { engine.clearReports() } }
+     }
+ }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/RecordedVoiceTest.kt b/app/src/test/kotlin/com/headunit/launcher/RecordedVoiceTest.kt
+index f4ff7c15..70cee18d 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/RecordedVoiceTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/RecordedVoiceTest.kt
+@@ -146,6 +146,22 @@ class RecordedVoiceTest {
+         }
+     }
+ 
++    /** Every warning that is spoken unless you choose a chime, from recordings alone. */
++    @Test fun theAppsOwnVoicesSayEveryWarning() {
++        for (dir in File("src/main/assets/voice").listFiles().orEmpty().sorted()) {
++            val own = RecordedVoice(dir.resolve("index.tsv").readLines())
++            inBoth {
++                val cameras = listOf("Speed camera ahead", "Red-light camera ahead").map { L.t(it) }
++                val reports = listOf("Accident", "Hazard", "Broken-down vehicle", "Mobile speed camera", "Traffic jam", "Roadworks", "Road closed", "Police").map { L.t(it) }
++                val lines = cameras + cameras.map { it + ". " + L.t("Slow down") } +
++                    listOf("Slow down", "Speed bump ahead", "Stop sign ahead", "Sharp bend ahead", "Average speed check ahead", "Your average speed is over the limit",
++                        "Level crossing ahead", "Ford ahead. The road may be flooded", "School ahead").map { L.t(it) } +
++                    reports.flatMap { listOf(L.t("{0} reported ahead", it), L.t("{0} reported ahead, not confirmed", it)) }
++                assertEquals(dir.name + " " + L.lang, emptyList<String>(), lines.filter { own.clips(it) == null })
++            }
++        }
++    }
++
+     /** A recording with another block before its samples, as Google's and ffmpeg's have. */
+     private fun wav(bytes: Int): ByteArray {
+         val b = java.nio.ByteBuffer.allocate(12 + 8 + 4 + 8 + bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+-- 
+2.56.1
+

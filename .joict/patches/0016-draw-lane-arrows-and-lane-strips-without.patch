@@ -1,0 +1,301 @@
+From 5d582a0163995db92228cdba27339cd71a6d1a99 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 21:45:12 +0100
+Subject: [PATCH] fix: draw lane arrows and lane strips without joints
+
+See-through strokes and strips drawn piece by piece showed brighter where they meet. Each arrow is now one shape, and the lane strip on the road fades in evenly.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/MapBinding.kt       | 25 +++---
+ .../com/headunit/launcher/MapRouteGeometry.kt | 19 +++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 17 +---
+ .../com/headunit/launcher/car/CarNav.kt       | 80 ++++++++++---------
+ .../com/headunit/launcher/ui/NavPage.kt       | 35 ++++----
+ .../headunit/launcher/MapRouteGeometryTest.kt | 14 ++++
+ 6 files changed, 112 insertions(+), 78 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+index 827b269e..27f12e85 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+@@ -3152,10 +3152,14 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+         // (they used to be close to the road's own colour and faded into it)
+         val offCol = if (night) "#262C38" else "#AEB6C4"
+         val isOn = Expression.eq(Expression.get("on"), lit(1))
+-        addL(st, FillLayer("dl-lane-fill", "dl-lane-bands").inSlot(MID)
+-            .fillColor(Expression.switchCase(isOn, col(onCol), col(offCol)))
+-            .fillOpacity(Expression.product(Expression.toNumber(Expression.get("a")), Expression.switchCase(isOn, lit(0.95), lit(0.9))))
+-            .fillEmissiveStrength(1.0).minZoom(15.5), labelBelow)
++        // (the see-through pieces at the start without smoothed edges, which are lines drawn over the neighbour's and showed every
++        // joint; the rest solid, where overlaps can't show)
++        val solid = Expression.gte(Expression.toNumber(Expression.get("a")), lit(1.0))
++        for ((id, full) in listOf("dl-lane-fade" to false, "dl-lane-fill" to true))
++            addL(st, FillLayer(id, "dl-lane-bands").inSlot(MID).filter(if (full) solid else Expression.not(solid))
++                .fillColor(Expression.switchCase(isOn, col(onCol), col(offCol)))
++                .fillOpacity(Expression.toNumber(Expression.get("a"))).fillAntialias(full)
++                .fillEmissiveStrength(1.0).minZoom(15.5), labelBelow)
+         val lineCol = "#FFFFFF"
+         addL(st, LineLayer("dl-lane-edge", "dl-lane-divs").inSlot(MID).filter(Expression.eq(Expression.get("s"), lit(1)))
+             .lineColor(lineCol).lineOpacity(0.95).lineEmissiveStrength(1.0)
+@@ -4551,14 +4555,11 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+             "SLIGHT_RIGHT" -> 45f; "RIGHT" -> 90f; "SHARP_RIGHT" -> 135f; "RIGHT_U_TURN" -> 180f
+             else -> 0f
+         }
+-        fun draw(p: Paint) {
+-            c.drawLine(32f, 74f, 32f, 44f, p)
+-            c.save(); c.rotate(ang, 32f, 44f)
+-            c.drawLine(32f, 44f, 32f, 18f, p)
+-            c.drawLine(32f, 18f, 22f, 28f, p)
+-            c.drawLine(32f, 18f, 42f, 28f, p)
+-            c.restore()
+-        }
++        // (one shape: see-through strokes drawn one by one show brighter where they meet)
++        val head = Path().apply { moveTo(32f, 44f); lineTo(32f, 18f); moveTo(22f, 28f); lineTo(32f, 18f); lineTo(42f, 28f) }
++        head.transform(android.graphics.Matrix().apply { setRotate(ang, 32f, 44f) })
++        val arrow = Path().apply { moveTo(32f, 74f); lineTo(32f, 44f); addPath(head) }
++        fun draw(p: Paint) { p.strokeJoin = Paint.Join.ROUND; c.drawPath(arrow, p) }
+         val out = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeCap = Paint.Cap.ROUND; strokeWidth = 12f; color = if (on) 0x66000000 else 0x99000000.toInt() }
+         draw(out)
+         val fill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt b/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
+index 9145f737..bd7dd972 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapRouteGeometry.kt
+@@ -105,6 +105,25 @@ internal object MapRouteGeometry {
+         return if (bestIndex >= 0 && bestPoint != null) bestIndex to bestPoint else null
+     }
+ 
++    /**
++     * A lane strip along [edges] (its left and right edge, place by place) cut into rings to fill, each with how solid it is: it
++     * comes up gradually over its first three stretches, in steps too small to see, and is fully solid after that.
++     */
++    fun fadeIn(edges: List<Pair<LL, LL>>): List<Pair<List<LL>, Double>> {
++        val fade = 3; val steps = 8
++        fun between(a: LL, b: LL, t: Double) = LL(a.lat + (b.lat - a.lat) * t, a.lon + (b.lon - a.lon) * t)
++        val out = ArrayList<Pair<List<LL>, Double>>()
++        for (k in 0 until edges.size - 1) {
++            val (l0, r0) = edges[k]; val (l1, r1) = edges[k + 1]
++            if (k >= fade) { out += listOf(l0, l1, r1, r0) to 1.0; continue }
++            for (j in 0 until steps) {
++                val a = j / steps.toDouble(); val b = (j + 1) / steps.toDouble()
++                out += listOf(between(l0, l1, a), between(l0, l1, b), between(r0, r1, b), between(r0, r1, a)) to (k + (a + b) / 2) / fade
++            }
++        }
++        return out
++    }
++
+     /**
+      * Where each line in [lines] (lane middles from the map) crosses the road at [p], going the way [heading] points: metres sideways
+      * from [p] (+ to the right), left to right, one per lane. Lines must run in the travel direction (within 25 degrees)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index e8f38c90..8c6a0a54 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -10223,15 +10223,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             var o = from
+             while (o < to) { samples += pointAt(r, o); sampleMids += mids(o); o += 10.0 }
+             samples += pointAt(r, to); sampleMids += mids(to)
+-            val last = samples.size - 1
+             for (i in 0 until n) {
+-                // cut into short pieces so the ribbon can fade in softly at its start
+-                for (k in 0 until last) {
+-                    val l = ArrayList<LL>(); val rt = ArrayList<LL>()
+-                    for (m in k..k + 1) { val (p, brg) = samples[m]; l += shifted(p, brg, leftE(sampleMids[m], i)); rt += shifted(p, brg, rightE(sampleMids[m], i)) }
+-                    val a = 0.5 + 0.5 * min(1.0, k / 3.0)
+-                    bands += MapBinding.LaneBand(l + rt.asReversed(), i in activeIdx, a)
+-                }
++                bands += MapRouteGeometry.fadeIn(samples.mapIndexed { m, (p, brg) -> shifted(p, brg, leftE(sampleMids[m], i)) to shifted(p, brg, rightE(sampleMids[m], i)) })
++                    .map { (ring, a) -> MapBinding.LaneBand(ring, i in activeIdx, a) }
+                 val edge = ArrayList<LL>(); for ((j, sp) in samples.withIndex()) edge += shifted(sp.first, sp.second, rightE(sampleMids[j], i))
+                 divs += MapBinding.LaneEdge(edge, i == n - 1)
+             }
+@@ -10243,11 +10237,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             var o = from
+             while (o < to) { samples += pointAt(r, o); o += 10.0 }
+             samples += pointAt(r, to)
+-            for (k in 0 until samples.size - 1) {
+-                val l = ArrayList<LL>(); val rt = ArrayList<LL>()
+-                for (m in k..k + 1) { val (p, brg) = samples[m]; l += shifted(p, brg, -1.6); rt += shifted(p, brg, 1.6) }
+-                bands += MapBinding.LaneBand(l + rt.asReversed(), true, 0.5 + 0.5 * min(1.0, k / 3.0))
+-            }
++            bands += MapRouteGeometry.fadeIn(samples.map { (p, brg) -> shifted(p, brg, -1.6) to shifted(p, brg, 1.6) })
++                .map { (ring, a) -> MapBinding.LaneBand(ring, true, a) }
+         }
+         map.setLaneBands(bands, divs)
+         // the route line moved into the lane you need (when the lanes are lined up with the road). One sideways offset along the
+diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+index 7e447fae..e0dae240 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+@@ -1042,45 +1042,49 @@ class MapScreen(carContext: CarContext, private val holder: CarHolder) : Screen(
+                 val cx = lw * i + lw / 2f
+                 if (i > 0) c.drawLine(lw * i.toFloat(), 8f, lw * i.toFloat(), h - 8f, sep)
+                 // the lane's other arrows first, then the ones to use on top
+-                for ((d, ok) in dirs.sortedBy { it.second }) {
+-                    val col = if (ok) Color.WHITE else 0x80FFFFFF.toInt()
+-                    line.color = col; head.color = col
+-                    val ang = when {
+-                        d.contains("U_TURN") -> 180.0
+-                        d.contains("SHARP") -> 135.0
+-                        d.contains("SLIGHT") || d.contains("BEAR") -> 45.0
+-                        d.contains("LEFT") || d.contains("RIGHT") -> 90.0
+-                        else -> 0.0
+-                    } * (if (d.contains("LEFT")) -1 else 1)
+-                    val baseY = h - 10f; val midY = h * 0.52f
+-                    val p = android.graphics.Path(); p.moveTo(cx, baseY)
+-                    val tipX: Float; val tipY: Float; val dirA: Double
+-                    if (Math.abs(ang) >= 179.0) {
+-                        // a U-turn: up, over and back down
+-                        val side = if (ang < 0) -1f else 1f
+-                        p.lineTo(cx, h * 0.34f)
+-                        p.quadTo(cx, 12f, cx + side * 14f, 12f)
+-                        p.quadTo(cx + side * 26f, 12f, cx + side * 26f, h * 0.34f)
+-                        p.lineTo(cx + side * 26f, h * 0.48f)
+-                        tipX = cx + side * 26f; tipY = h * 0.48f + 4f; dirA = 180.0
+-                    } else {
+-                        p.lineTo(cx, midY)
+-                        val len = if (ang == 0.0) midY - 16f else 26f
+-                        val r = Math.toRadians(ang)
+-                        tipX = cx + (Math.sin(r) * len).toFloat(); tipY = midY - (Math.cos(r) * len).toFloat()
+-                        p.lineTo(tipX, tipY); dirA = ang
++                // (the other ones faded together, as one picture: faded one by one they show brighter where they meet)
++                line.color = Color.WHITE; head.color = Color.WHITE
++                for ((ok, same) in dirs.groupBy { it.second }.toSortedMap()) {
++                    c.saveLayerAlpha(null, if (ok) 255 else 128)
++                    for ((d, _) in same) {
++                        val ang = when {
++                            d.contains("U_TURN") -> 180.0
++                            d.contains("SHARP") -> 135.0
++                            d.contains("SLIGHT") || d.contains("BEAR") -> 45.0
++                            d.contains("LEFT") || d.contains("RIGHT") -> 90.0
++                            else -> 0.0
++                        } * (if (d.contains("LEFT")) -1 else 1)
++                        val baseY = h - 10f; val midY = h * 0.52f
++                        val p = android.graphics.Path(); p.moveTo(cx, baseY)
++                        val tipX: Float; val tipY: Float; val dirA: Double
++                        if (Math.abs(ang) >= 179.0) {
++                            // a U-turn: up, over and back down
++                            val side = if (ang < 0) -1f else 1f
++                            p.lineTo(cx, h * 0.34f)
++                            p.quadTo(cx, 12f, cx + side * 14f, 12f)
++                            p.quadTo(cx + side * 26f, 12f, cx + side * 26f, h * 0.34f)
++                            p.lineTo(cx + side * 26f, h * 0.48f)
++                            tipX = cx + side * 26f; tipY = h * 0.48f + 4f; dirA = 180.0
++                        } else {
++                            p.lineTo(cx, midY)
++                            val len = if (ang == 0.0) midY - 16f else 26f
++                            val r = Math.toRadians(ang)
++                            tipX = cx + (Math.sin(r) * len).toFloat(); tipY = midY - (Math.cos(r) * len).toFloat()
++                            p.lineTo(tipX, tipY); dirA = ang
++                        }
++                        c.drawPath(p, line)
++                        // the arrowhead, pointing the way the arrow goes
++                        val r = Math.toRadians(dirA)
++                        val fx = Math.sin(r).toFloat(); val fy = -Math.cos(r).toFloat()
++                        val px = -fy; val py = fx
++                        val hp = android.graphics.Path()
++                        hp.moveTo(tipX + fx * 12f, tipY + fy * 12f)
++                        hp.lineTo(tipX - fx * 4f + px * 12f, tipY - fy * 4f + py * 12f)
++                        hp.lineTo(tipX - fx * 4f - px * 12f, tipY - fy * 4f - py * 12f)
++                        hp.close()
++                        c.drawPath(hp, head)
+                     }
+-                    c.drawPath(p, line)
+-                    // the arrowhead, pointing the way the arrow goes
+-                    val r = Math.toRadians(dirA)
+-                    val fx = Math.sin(r).toFloat(); val fy = -Math.cos(r).toFloat()
+-                    val px = -fy; val py = fx
+-                    val hp = android.graphics.Path()
+-                    hp.moveTo(tipX + fx * 12f, tipY + fy * 12f)
+-                    hp.lineTo(tipX - fx * 4f + px * 12f, tipY - fy * 4f + py * 12f)
+-                    hp.lineTo(tipX - fx * 4f - px * 12f, tipY - fy * 4f - py * 12f)
+-                    hp.close()
+-                    c.drawPath(hp, head)
++                    c.restore()
+                 }
+             }
+             return bmp
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+index 901e14da..f6987d05 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+@@ -54,7 +54,6 @@ import androidx.compose.material.icons.Icons
+ import androidx.compose.material.icons.rounded.AddRoad
+ import androidx.compose.foundation.layout.widthIn
+ import com.headunit.launcher.LaneSec
+-import androidx.compose.ui.graphics.drawscope.rotate
+ import androidx.compose.ui.graphics.drawscope.clipRect
+ import androidx.compose.material.icons.rounded.Add
+ import androidx.compose.material.icons.rounded.Share
+@@ -904,22 +903,28 @@ internal fun LaneRow(sec: LaneSec, maneuver: String, near: Boolean = false) {
+                 Color.White.copy(alpha = a * (if (active) 0.96f else 0.12f)), o(x0 + gap / 2, 3.dp.toPx()),
+                 androidx.compose.ui.geometry.Size(cw - gap, size.height - 6.dp.toPx()), androidx.compose.ui.geometry.CornerRadius(13.dp.toPx()),
+             )
+-            // the arrows that are not the one you need are drawn first, so the highlighted one sits on top
+-            val dirs = lane.dirs.sortedBy { d -> if (if (anyFollow) d == lane.follow else laneMatches(d, maneuver)) 1 else 0 }
+-            dirs.forEach { d ->
+-                val hit = if (anyFollow) d == lane.follow else laneMatches(d, maneuver)
++            // the arrows that are not the one you need are drawn first, so the highlighted one sits on top; those of one colour are a
++            // single shape, as see-through strokes drawn one by one show brighter where they meet
++            val baseY = size.height - 13.dp.toPx()
++            val midY = size.height * 0.52f
++            val len = 14.dp.toPx() + 2.dp.toPx() * grow
++            val hd = 6.5.dp.toPx()
++            val (hits, others) = lane.dirs.partition { d -> if (anyFollow) d == lane.follow else laneMatches(d, maneuver) }
++            for ((dirs, hit) in listOf(others to false, hits to true)) {
++                if (dirs.isEmpty()) continue
+                 val col = if (active) ink.copy(alpha = a * (if (hit) 1f else 0.35f)) else Color.White.copy(alpha = a * 0.5f)
+-                val baseY = size.height - 13.dp.toPx()
+-                val midY = size.height * 0.52f
+-                val len = (14.dp.toPx() + 2.dp.toPx() * grow)
+-                drawLine(col, o(cx, baseY), o(cx, midY), stroke, round)
+-                rotate(laneAngle(d), o(cx, midY)) {
+-                    val tip = o(cx, midY - len)
+-                    drawLine(col, o(cx, midY), tip, stroke, round)
+-                    val hd = 6.5.dp.toPx()
+-                    drawLine(col, tip, o(cx - hd, tip.y + hd), stroke, round)
+-                    drawLine(col, tip, o(cx + hd, tip.y + hd), stroke, round)
++                val path = androidx.compose.ui.graphics.Path()
++                path.moveTo(cx, baseY); path.lineTo(cx, midY)
++                dirs.forEach { d ->
++                    val r = Math.toRadians(laneAngle(d).toDouble())
++                    val sin = kotlin.math.sin(r).toFloat(); val cos = kotlin.math.cos(r).toFloat()
++                    // (x, y) from the bend, for an arrow that points up, turned into the arrow's direction
++                    fun turned(x: Float, y: Float) = o(cx + x * cos - y * sin, midY + x * sin + y * cos)
++                    val tip = turned(0f, -len); val left = turned(-hd, hd - len); val right = turned(hd, hd - len)
++                    path.moveTo(cx, midY); path.lineTo(tip.x, tip.y)
++                    path.moveTo(left.x, left.y); path.lineTo(tip.x, tip.y); path.lineTo(right.x, right.y)
+                 }
++                drawPath(path, col, style = androidx.compose.ui.graphics.drawscope.Stroke(stroke, cap = round, join = androidx.compose.ui.graphics.StrokeJoin.Round))
+             }
+         }
+     }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt b/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
+index 4ac44250..6df94421 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/MapRouteGeometryTest.kt
+@@ -14,6 +14,20 @@ class MapRouteGeometryTest {
+         assertTrue(offsets.single() in 4.0..7.0)
+     }
+ 
++    @Test fun laneStripFadesInWithoutGapsAndThenIsSolid() {
++        val edges = (0..6).map { LL(50.0 + it * 0.0001, -1.0) to LL(50.0 + it * 0.0001, -0.99995) }
++        val pieces = MapRouteGeometry.fadeIn(edges)
++        // each piece starts exactly where the one before ended
++        pieces.zipWithNext { (a, _), (b, _) -> assertEquals(a[1], b[0]); assertEquals(a[2], b[3]) }
++        assertEquals(edges.first().first, pieces.first().first[0])
++        assertEquals(edges.last().second, pieces.last().first[2])
++        val solid = pieces.map { it.second }
++        assertTrue(solid.first() < 0.05)
++        assertTrue(solid.zipWithNext().all { (a, b) -> b >= a && b - a < 0.05 })
++        assertEquals(3, solid.count { it == 1.0 })
++        assertTrue(MapRouteGeometry.fadeIn(edges.take(1)).isEmpty())
++    }
++
+     @Test fun projectsOntoNearestSegment() {
+         val points = listOf(LL(50.0, -1.0), LL(50.0, -0.999), LL(50.001, -0.999))
+         val projected = MapRouteGeometry.projectOn(points, LL(50.0001, -0.9995))
+-- 
+2.56.1
+

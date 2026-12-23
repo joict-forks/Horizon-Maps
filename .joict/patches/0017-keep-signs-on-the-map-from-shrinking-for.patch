@@ -1,0 +1,105 @@
+From 0b6c61f2a3bd0cfaf313dc23127251021284d6a1 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Wed, 23 Dec 2026 21:45:12 +0100
+Subject: [PATCH] fix: keep signs on the map from shrinking for a moment
+
+With a size given per zoom level, a sign put on the map just as the zoom passed a whole level was drawn at a third of its size until the next time: traffic lights flickered at the start of a trip. The size is now one curve.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../com/headunit/launcher/MapBinding.kt       | 21 +++++++++++++++----
+ .../kotlin/com/headunit/launcher/ScreenFit.kt | 13 ++++++++++++
+ .../com/headunit/launcher/ScreenFitTest.kt    |  9 ++++++++
+ 3 files changed, 39 insertions(+), 4 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+index 27f12e85..ce058d99 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MapBinding.kt
+@@ -3915,6 +3915,19 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+     /** How a sign's size changes with zoom: a little smaller zoomed out, full size close up (it used to vary eightfold). */
+     private val signZooms = listOf(10.0 to 0.7, 12.0 to 0.75, 13.0 to 0.8, 15.0 to 0.9, 17.0 to 1.0, 19.0 to 1.05)
+ 
++    /**
++     * The zooms given to the map: only the first and the last, joined by one curve ([signCurve]). With steps in between, the map
++     * sizes a sign by the steps round the zoom of the map tile it's on, and a sign put on the map just as the zoom passed a whole
++     * level was drawn at a third of its size until the next time: traffic lights flickered at the start of a trip.
++     */
++    private val signEnds = listOf(signZooms.first(), signZooms.last())
++
++    /** The curve between [signEnds] that gives a sign its own size at zoom 17, where you drive. */
++    private fun signCurve(baseUi: Double, routeMin: Boolean = true): Expression {
++        fun at(z: Double) = signWidth(baseUi, z, signZooms.first { it.first == z }.second, routeMin)
++        return Expression.exponential(ScreenFit.curveBase(signEnds[0].first, at(signEnds[0].first), 17.0, at(17.0), signEnds[1].first, at(signEnds[1].first)))
++    }
++
+     /** How wide a sign is at full size, in the app's own screen units, and so how wide it shows on the map at [z]. */
+     private fun signWidth(baseUi: Double, z: Double, f: Double, routeMin: Boolean = true): Double =
+         if (routeMin) maxOf(baseUi * kEff * f, 1.5 * routeAt(z)) else baseUi * kEff * f
+@@ -3945,8 +3958,8 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+     private fun signSize(id: String, baseUi: Double, perFeature: Boolean = false, fallbackW: Float = 48f, routeMin: Boolean = true): Expression {
+         val w = (imgW[id] ?: fallbackW).coerceAtLeast(4f).toDouble()
+         val args = ArrayList<Expression>()
+-        args += Expression.linear(); args += Expression.zoom()
+-        for ((z, f) in signZooms) {
++        args += signCurve(baseUi, routeMin); args += Expression.zoom()
++        for ((z, f) in signEnds) {
+             val size = signWidth(baseUi, z, f, routeMin) / w
+             args += lit(z)
+             args += if (perFeature) Expression.product(lit(size), Expression.coalesce(Expression.get("sc"), lit(1.0))) else lit(size)
+@@ -4197,8 +4210,8 @@ class MapBinding(private val ctx: Context, fast: Boolean = false, res: Float = 1
+         // (both pictures' real widths on the map: the round speed sign is 54 units, the lorry sign 104 pixels at the default density)
+         val lorryW = 104f / ((Bitmap.createBitmap(1, 1, Bitmap.Config.ALPHA_8).density.takeIf { it > 0 } ?: 160) / 160f)
+         val args = ArrayList<Expression>()
+-        args += Expression.linear(); args += Expression.zoom()
+-        for ((z, f) in signZooms) {
++        args += signCurve(SIGN_LIMIT); args += Expression.zoom()
++        for ((z, f) in signEnds) {
+             args += lit(z); args += Expression.switchCase(isSpeed, lit(signWidth(SIGN_LIMIT, z, f) / 54.0 * limScale),
+                 lit(signWidth(SIGN_LORRY, z, f) / lorryW))
+         }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ScreenFit.kt b/app/src/main/kotlin/com/headunit/launcher/ScreenFit.kt
+index 8ce56db1..029c1d1a 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ScreenFit.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ScreenFit.kt
+@@ -14,6 +14,19 @@ import kotlin.math.min
+  */
+ internal object ScreenFit {
+ 
++    /**
++     * The base of the exponential curve from [v0] at zoom [z0] to [v1] at [z1] that passes through [v] at [z] (1 = a straight line,
++     * also when the values rise evenly or level off).
++     */
++    fun curveBase(z0: Double, v0: Double, z: Double, v: Double, z1: Double, v1: Double): Double {
++        if (v1 - v0 < 1e-9) return 1.0
++        val want = (v - v0) / (v1 - v0)
++        if (want >= (z - z0) / (z1 - z0)) return 1.0
++        var lo = 1.0001; var hi = 4.0
++        repeat(40) { val b = (lo + hi) / 2; if ((Math.pow(b, z - z0) - 1) / (Math.pow(b, z1 - z0) - 1) > want) lo = b else hi = b }
++        return lo
++    }
++
+     // ---- Android Auto: the size of a unit ----
+ 
+     /**
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ScreenFitTest.kt b/app/src/test/kotlin/com/headunit/launcher/ScreenFitTest.kt
+index de64f83d..1b0016eb 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ScreenFitTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ScreenFitTest.kt
+@@ -205,4 +205,13 @@ class ScreenFitTest {
+         assertTrue(!ScreenFit.needsRoom(0.2f, false))
+         assertTrue(!ScreenFit.needsRoom(0.6f, true))
+     }
++
++    @Test
++    fun `a sign's size curve passes through its size at driving zoom`() {
++        val b = ScreenFit.curveBase(10.0, 10.5, 17.0, 28.8, 19.0, 43.2)
++        val at17 = 10.5 + (43.2 - 10.5) * (Math.pow(b, 7.0) - 1) / (Math.pow(b, 9.0) - 1)
++        assertEquals(28.8, at17, 0.01)
++        assertEquals(1.0, ScreenFit.curveBase(10.0, 0.7, 17.0, 1.0, 19.0, 1.05), 0.0)
++        assertEquals(1.0, ScreenFit.curveBase(10.0, 5.0, 17.0, 5.0, 19.0, 5.0), 0.0)
++    }
+ }
+-- 
+2.56.1
+
