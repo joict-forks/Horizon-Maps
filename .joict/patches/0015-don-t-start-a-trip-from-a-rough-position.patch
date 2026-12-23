@@ -1,39 +1,54 @@
-From 3aa54847eaa781463aef89fc7d2ad9b337808694 Mon Sep 17 00:00:00 2001
+From ef9ef5e826b3d3dfa1117db1a01ff93e5295ce90 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 17:58:03 +0100
 Subject: [PATCH] fix: don't start a trip from a rough position
 
 When Android Auto connects, the GPS can start again, and its first positions can be hundreds of metres out. A rough position that adds nothing to a better one from just before is left out, and a trip planned from a rough position is planned again once the GPS is sure.
 
-Standing still, indoors above all, the GPS also wanders to other streets at made-up speeds. Such a position no longer moves you: only a good one does, or really riding off (a speed well above its own error, with the phone's motion sensor not lying still). The phone and the car screen share where you stand.
+Standing still, indoors above all, the GPS also wanders to other streets at made-up speeds. Such a position no longer moves you: only a better one does, or really riding off (a speed well above its own error, with the phone's motion sensor not lying still). You also stay where you were when the GPS was off for a while. The phone and the car screen share where you stand, and the car's own positions are checked the same way.
+
+At home, at work or at a place of your own that is an address, a trip starts on the street in that address, not on the one behind the house. The point on that street is looked up once and kept.
 
 A slow, rough last position is no longer carried on along the route either: indoors the arrow drove off with the phone lying still.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01NfuJdjmcpopbGxeh4M2qcH
+Claude-Session: https://claude.ai/code/session_01NfuJdiYhfUQWa8vt2A51kL
 ---
- .../kotlin/com/headunit/launcher/NavEngine.kt |  33 ++++-
- .../com/headunit/launcher/NavigationPolicy.kt |  16 +++
- .../com/headunit/launcher/StandingStill.kt    | 121 ++++++++++++++++++
- .../headunit/launcher/NavigationPolicyTest.kt |  19 +++
- .../headunit/launcher/StandingStillTest.kt    |  81 ++++++++++++
- 5 files changed, 263 insertions(+), 7 deletions(-)
+ .../kotlin/com/headunit/launcher/NavEngine.kt |  74 ++++++-
+ .../com/headunit/launcher/NavigationPolicy.kt |  16 ++
+ .../kotlin/com/headunit/launcher/Overpass.kt  |   4 +-
+ .../kotlin/com/headunit/launcher/Prefs.kt     |   2 +
+ .../com/headunit/launcher/StandingStill.kt    | 182 ++++++++++++++++++
+ .../kotlin/com/headunit/launcher/Store.kt     |   5 +-
+ .../headunit/launcher/NavigationPolicyTest.kt |  19 ++
+ .../headunit/launcher/StandingStillTest.kt    | 119 ++++++++++++
+ 8 files changed, 409 insertions(+), 12 deletions(-)
  create mode 100644 app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
  create mode 100644 app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index d9857ace..e8f38c90 100644
+index d9857ace..9697a471 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -1641,6 +1641,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -156,7 +156,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     }
+ 
+     // saved places, departure planner, road info
+-    val places = PlaceStore(prefs)
++    val places = PlaceStore(prefs).also { it.onSaved = ::loadAddresses }
+     val trips = TripStore(prefs)
+     var pendingSave by mutableStateOf<String?>(null)
+     var departMin by mutableIntStateOf(0)
+@@ -1641,6 +1641,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (lm != null) return
          val m = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
          lm = m
 +        StandingStill.start(ctx, this)
++        loadAddresses()
          try {
              if (m.allProviders.contains(LocationManager.GPS_PROVIDER))
                  m.requestLocationUpdates(LocationManager.GPS_PROVIDER, 1000L, 0f, this, Looper.getMainLooper())
-@@ -1648,8 +1649,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1648,8 +1650,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  m.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 0f, this, Looper.getMainLooper())
              // the newer of the two last positions the phone remembers (the GPS one can be from the last drive, hours ago and
              // somewhere else: it always won, even over a network position from a minute ago)
@@ -41,11 +56,11 @@ index d9857ace..e8f38c90 100644
 -                .maxByOrNull { it.elapsedRealtimeNanos }?.let { handleLocation(it, true) }
 +            // (unless the newer one is only a rougher guess at the same place)
 +            (StandingStill.recent() ?: listOfNotNull(m.getLastKnownLocation(LocationManager.GPS_PROVIDER), m.getLastKnownLocation(LocationManager.NETWORK_PROVIDER))
-+                .sortedBy { it.elapsedRealtimeNanos }.reduceOrNull { old, new -> if (addsNothing(new, old)) old else new })?.let { handleLocation(it, true) }
++                .sortedBy { it.elapsedRealtimeNanos }.reduceOrNull { old, new -> if (addsNothing(new, old)) old else new }?.let { StandingStill.settled(it) })?.let { handleLocation(it, true) }
          } catch (e: SecurityException) {
              lm = null
              toast(L.t("Location permission is needed for navigation"))
-@@ -1661,6 +1663,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1661,6 +1664,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
  
      fun stopLocation() {
          try { lm?.removeUpdates(this) } catch (_: Exception) {}
@@ -53,7 +68,16 @@ index d9857ace..e8f38c90 100644
          lm = null
      }
  
-@@ -1731,7 +1734,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1692,7 +1696,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         CarDiag.gps = "car GPS on, a position every ${"%.1f".format(java.util.Locale.US, carGapMs / 1000.0)} s, " +
+             (if (location.hasSpeed()) "with speed" else "no speed") + ", car speed sensor " + (if (carSpeedMs != null) "yes" else "no")
+         if (carFeedSlow() && now - phoneGpsAt < 3000L) return
+-        val copy = Location(location).apply { provider = LocationManager.GPS_PROVIDER }
++        val copy = StandingStill.checkCar(location).let { Location(it) }.apply { provider = LocationManager.GPS_PROVIDER }
+         handleLocation(copy, false)
+     }
+ 
+@@ -1731,7 +1735,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val usePhone = phoneGps && carFeedSlow()
          if (usePhone) phoneGpsAt = now
          if (isCar && now - carLocationAt < 5000L && !usePhone) return
@@ -62,7 +86,7 @@ index d9857ace..e8f38c90 100644
      }
      // Android 10 and older have no built-in versions of these: without them the app crashed as soon as GPS was switched off or on
      override fun onProviderDisabled(provider: String) {}
-@@ -1748,11 +1751,22 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1748,11 +1752,22 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (walk != null && !isCar) try { walkTick(LL(l.latitude, l.longitude)) } catch (e: Exception) { }
      }
  
@@ -85,7 +109,7 @@ index d9857ace..e8f38c90 100644
          run {
              val t = System.currentTimeMillis()
              // where you are exactly (and which way you're facing), for the map to open right there next time
-@@ -1777,6 +1791,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1777,6 +1792,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          // with the GPS gone (a tunnel) a rough mobile-network position would throw the route off: keep estimating along the route instead
          else if (route != null && !previewing && glideOnRoute &&
              NavigationPolicy.shouldRejectNetworkPositionOnRoute(if (l.hasAccuracy()) l.accuracy.toDouble() else null, now - lastGpsTime)) return
@@ -93,7 +117,50 @@ index d9857ace..e8f38c90 100644
          val cur = LL(l.latitude, l.longitude)
          var h = demoGpsFix.latest?.heading ?: fix?.heading ?: 0.0
          if (l.hasBearing() && l.hasSpeed() && l.speed > 1.0f) h = l.bearing.toDouble()
-@@ -3868,6 +3883,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -3813,6 +3829,42 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         streetFound[key] = out
+         return out
+     }
++    /** The entrance of the address [p] on its [street], from TomTom. */
++    private fun entrance(p: Place, street: String): LL? = try {
++        val address = if (Overpass.streetOf(p.name) != null || Overpass.streetOf(p.name.substringBefore(',')) != null) p.name + ", " + p.sub else p.sub
++        if (!hasKey) null else TomTomRest.geocode(apiKey, "", address, p.pos)
++            .firstOrNull { it.onStreet && Geo.dist(it.pos, p.pos) < 150.0 && Overpass.streetOf(it.name).equals(street, true) }?.pos
++    } catch (e: Exception) { null }
++
++    private var addressJob: kotlinx.coroutines.Job? = null
++    /**
++     * Your saved places that are an address, each with the point of its own street in front of it, for [StandingStill]. A street is
++     * looked up once and kept, so it's there the moment the app opens, also without a signal.
++     */
++    private fun loadAddresses() {
++        val saved = listOfNotNull(places.slot("home"), places.slot("work")) + places.customs().map { it.place }
++        val known = try { org.json.JSONObject(prefs.s(PreferenceKeys.ADDRESS_STREETS, "{}")) } catch (e: Exception) { org.json.JSONObject() }
++        fun use() = StandingStill.setAddresses(saved.mapNotNull { p ->
++            known.optString(streetKey(p)).split(',').mapNotNull { it.toDoubleOrNull() }.takeIf { it.size == 2 }?.let { StandingStill.Address(p.pos, LL(it[0], it[1])) }
++        })
++        use()
++        val todo = saved.filter { !known.has(streetKey(it)) }
++        if (todo.isEmpty() || !hasOnline) return
++        addressJob?.cancel()
++        addressJob = scope.launch {
++            // (the map servers are often too busy to answer: tried again a few times)
++            for (n in 0 until 5) for (p in todo) {
++                if (known.has(streetKey(p))) continue
++                val street = listOf(p.name, p.name.substringBefore(','), p.sub.substringBefore(',')).firstNotNullOfOrNull { Overpass.streetOf(it) } ?: continue
++                if (n > 0) delay(20_000L)
++                val at = withContext(Dispatchers.IO) { entrance(p, street) ?: Overpass.nearestOnStreet(p.pos, street, patient = true) } ?: continue
++                known.put(streetKey(p), String.format(Locale.US, "%.6f,%.6f", at.lat, at.lon))
++                prefs.put(PreferenceKeys.ADDRESS_STREETS, known.toString())
++                use()
++            }
++        }
++    }
++
+     /** Street points already looked up (by address), so picking one again, or one looked up while the results showed, is instant. */
+     private val streetFound = java.util.concurrent.ConcurrentHashMap<String, LL>()
+     private fun streetKey(p: Place) = p.name.lowercase() + "@" + Math.round(p.pos.lat * 1e4) + "," + Math.round(p.pos.lon * 1e4)
+@@ -3868,6 +3920,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (!keepVia) via = stops
          if (!hasOnline && !OfflineRouter.installed(ctx)) { toast(L.t("To plan routes, add a free TomTom key or Mapbox token in Settings > Keys & accounts, or download the offline pack"), 7000); dropTripSettings(); return }
          val from = fix?.pos ?: map.center() ?: run { dropTripSettings(); return }
@@ -101,7 +168,7 @@ index d9857ace..e8f38c90 100644
          if (fix == null) toast(L.t("No GPS fix yet: routing from the map centre. Use the demo drive to simulate."), 5000)
          busy = true
          routeJob = scope.launch {
-@@ -5678,15 +5694,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -5678,15 +5731,17 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          val f = fix ?: return
          // in a tunnel (no fix for a while) the arrow keeps going along the route at the last speed for up to two minutes,
          // instead of stopping and then jumping when the signal comes back
@@ -121,7 +188,7 @@ index d9857ace..e8f38c90 100644
          val drMax = when {
              tunHere != null -> (((tunHere.second - mProg) / maxOf(spdEst, 3.0)) + 60.0).coerceIn(120.0, 1200.0)
              mSpeed > 12.0 -> 300.0
-@@ -6048,11 +6066,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6048,11 +6103,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          }
          // (not while standing still off the road, in a driveway or a car park: the new route starts on the road, you're still off it,
          // and it re-planned about every 5 s for as long as you stood there, stingone #463)
@@ -135,7 +202,7 @@ index d9857ace..e8f38c90 100644
              }
          } else if (wrongWay && newFix) {
              if (System.currentTimeMillis() - lastReroute > 12_000L) { offCount += 2; if (offCount >= 3) reroute() else startPreReroute() }
-@@ -6061,6 +6079,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6061,6 +6116,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              offCount += 2
              if (offCount >= 3) reroute() else startPreReroute()
          } else if (gpsReliableForReroute && newFix) {
@@ -170,12 +237,41 @@ index 36388e5f..3fa7db33 100644
      /**
       * Reject uncertain network positions while following a route. Once GPS has been gone for a minute or more (a weak GPS aerial on a
       * head unit, or a very long tunnel), a rough position up to 150 m is taken again, or the arrow would only ever be estimated.
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Overpass.kt b/app/src/main/kotlin/com/headunit/launcher/Overpass.kt
+index 890eddc0..abe6d4e8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Overpass.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Overpass.kt
+@@ -107,9 +107,9 @@ object Overpass {
+      * often in the middle of the plot, and the route then ended on whichever road was nearest to that, which could be the one
+      * behind the house rather than the one it's on. A few seconds at most (it's asked before the route is planned).
+      */
+-    fun nearestOnStreet(p: LL, street: String, radius: Int = 150): LL? = try {
++    fun nearestOnStreet(p: LL, street: String, radius: Int = 150, patient: Boolean = false): LL? = try {
+         val esc = street.replace("\\", "\\\\").replace("\"", "\\\"")
+-        val els = run("[out:json][timeout:5];way(around:$radius,${p.lat},${p.lon})[\"highway\"][\"name\"=\"$esc\"];out geom;", 2500, 4000, 2)
++        val els = run("[out:json][timeout:5];way(around:$radius,${p.lat},${p.lon})[\"highway\"][\"name\"=\"$esc\"];out geom;", 2500, if (patient) 15_000 else 4000, if (patient) endpoints.size else 2)
+         val kx = 111320.0 * Math.cos(Math.toRadians(p.lat)); val ky = 110540.0
+         var best: LL? = null; var bd = Double.MAX_VALUE
+         for (i in 0 until els.length()) {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index a30b53bb..954e0435 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -524,6 +524,8 @@ internal object PreferenceKeys {
+     const val SPEEDTILT = "speedtilt"
+     const val SPEEDWARN = "speedwarn"
+     const val STARTPOS = "startpos"
++    /** The point on its own street for each saved address (JSON, "lat,lon" by address). */
++    const val ADDRESS_STREETS = "addressstreets"
+     const val SYSDARKSEEN = "sysdarkseen"
+     const val TAPSELECT = "tapselect"
+     const val TERRAIN = "terrain"
 diff --git a/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt b/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
 new file mode 100644
-index 00000000..ae72ddb2
+index 00000000..b8427630
 --- /dev/null
 +++ b/app/src/main/kotlin/com/headunit/launcher/StandingStill.kt
-@@ -0,0 +1,121 @@
+@@ -0,0 +1,182 @@
 +package com.headunit.launcher
 +
 +import android.content.Context
@@ -191,11 +287,23 @@ index 00000000..ae72ddb2
 +/**
 + * Keeps you where you are while you stand still. Indoors, or with the phone in a bag, the GPS wanders off by up to a hundred metres and
 + * makes up speeds of 20 km/h, with an error it says is only 20 m: that put you in another street, where the route was then planned from.
-+ * A position only moves you when it's a good one, when you're really on the move, or when it stays far away.
++ * A position only moves you when it's a better one, when you're really on the move, or when it's plainly somewhere else. At a saved
++ * address you stand on the street in that address: the GPS can't tell the front of a house from the street behind it.
 + */
 +internal class StandingStill {
 +    /** [speedError] in m/s, null when not known; [accuracy] in metres, 0 when not known. */
 +    data class Reading(val pos: LL, val accuracy: Double, val speed: Double, val speedError: Double?, val atMs: Long)
++
++    /** A saved address at [place], and the point of its own street in front of it. */
++    data class Address(val place: LL, val street: LL)
++
++    /** Your saved addresses. */
++    var addresses: List<Address> = emptyList()
++        set(v) {
++            if (v == field) return
++            field = v
++            if (!moving) held = held?.let { onStreet(it) }
++        }
 +
 +    private var held: Reading? = null
 +    private var lastAtMs = 0L
@@ -204,36 +312,61 @@ index 00000000..ae72ddb2
 +    private var doubtCount = 0
 +    private var farCount = 0
 +
++    private fun near(a: LL, r: Reading, metres: Double) = Geo.dist(a, r.pos) <= metres + minOf(r.accuracy, 100.0)
++
++    /** [r], on the street of the saved address it's at. Not when it's so exact that it can only be outside, unless the phone lies still. */
++    private fun onStreet(r: Reading, lyingStill: Boolean? = null): Reading {
++        if (r.accuracy > 0.0 && r.accuracy <= SHARP && lyingStill != true) return r
++        val a = addresses.filter { near(it.place, r, 40.0) }.minByOrNull { Geo.dist(it.place, r.pos) } ?: return r
++        return r.copy(pos = a.street, accuracy = minOf(r.accuracy, GOOD))
++    }
++
++    /** The best guess for a position that isn't a live GPS one: where you stood last, when that can be the same place, or a saved address. */
++    fun settle(r: Reading): Reading {
++        if (moving && r.atMs - lastAtMs < 120_000L) return r
++        return held?.takeIf { it.accuracy <= r.accuracy && near(it.pos, r, 30.0) }?.copy(speed = 0.0, atMs = r.atMs) ?: onStreet(r)
++    }
++
 +    /** Where you are and how fast you go, given the new [r]. [lyingStill]: the phone's motion sensor says so (null: not known). */
 +    fun next(r: Reading, lyingStill: Boolean?): Reading {
-+        // the GPS was off for a while: you can be anywhere
-+        if (r.atMs - lastAtMs > 120_000L) { held = null; moving = false; sureCount = 0; farCount = 0 }
++        // the GPS was off for a while: you can be anywhere, but when this can be the same place you're still there
++        if (r.atMs - lastAtMs > 120_000L) {
++            if (held?.let { near(it.pos, r, 30.0) } != true) held = null
++            moving = false; sureCount = 0; farCount = 0
++        }
 +        lastAtMs = r.atMs
 +        // a speed within twice its own error is no proof of moving
 +        val sure = r.speed > maxOf(1.0, 2 * (r.speedError ?: 0.0)) && lyingStill != true
-+        val exact = r.accuracy <= GOOD
++        val sharp = r.accuracy <= SHARP
 +        if (moving) {
 +            // standing still again after three positions; or after ten that may or may not be, as when you've gone indoors
 +            doubtCount = if (sure) 0 else if (r.speed < 1.0 || lyingStill == true) doubtCount + 4 else doubtCount + 1
 +            if (doubtCount < 10) { held = r; return r }
 +            moving = false; sureCount = 0; farCount = 0
++            held = held?.let { onStreet(it, lyingStill) }
 +        }
 +        sureCount = if (sure) sureCount + 1 else 0
 +        val h = held
 +        farCount = if (h != null && Geo.dist(h.pos, r.pos) > 250.0 + 3 * r.accuracy) farCount + 1 else 0
-+        if (sureCount >= 3 || (sure && exact)) { moving = true; doubtCount = 0; held = r; return r }
-+        if (h == null || exact || r.accuracy < h.accuracy * 0.7 || farCount >= 5) {
++        if (sureCount >= 3 || (sure && sharp)) { moving = true; doubtCount = 0; held = r; return r }
++        // (a phone that lies still hasn't gone anywhere, however exact the GPS says it is)
++        val elsewhere = lyingStill != true && h != null && (sharp || r.accuracy <= GOOD && Geo.dist(h.pos, r.pos) > 3 * (r.accuracy + h.accuracy))
++        if (h == null || elsewhere || r.accuracy < h.accuracy * 0.7 || farCount >= 5) {
 +            farCount = 0
-+            return r.copy(speed = 0.0).also { held = it }
++            return onStreet(r, lyingStill).copy(speed = 0.0).also { held = it }
 +        }
 +        return h.copy(speed = 0.0, atMs = r.atMs)
 +    }
 +
 +    /** One for the phone's and the car's screen, so the car's starts from the same place when Android Auto connects. */
 +    companion object : SensorEventListener {
-+        /** Metres: positions this exact are always taken. */
++        /** Metres: as exact as the GPS gets indoors, by its own account. */
 +        private const val GOOD = 12.0
++        /** Metres: only outside, under an open sky. */
++        private const val SHARP = 6.0
 +        private val shared = StandingStill()
++        /** The car's own positions: some cars pass on the phone's, with the same errors. */
++        private val car = StandingStill()
 +        private var lastIn = 0L
 +        private var lastOut: Location? = null
 +        private val motion = Motion()
@@ -241,16 +374,40 @@ index 00000000..ae72ddb2
 +
 +        /** The phone's GPS position [l], or the place you're standing still at when [l] says nothing better. */
 +        fun check(l: Location): Location {
-+            if (l.provider != LocationManager.GPS_PROVIDER || !l.hasSpeed()) return l
++            if (l.provider != LocationManager.GPS_PROVIDER || !l.hasSpeed()) return settled(l)
 +            // (both screens get the same position)
 +            lastOut?.let { if (lastIn == l.elapsedRealtimeNanos) return it }
-+            val at = l.elapsedRealtimeNanos / 1_000_000L
-+            val out = shared.next(Reading(LL(l.latitude, l.longitude), if (l.hasAccuracy()) l.accuracy.toDouble() else 0.0, l.speed.toDouble(),
-+                if (l.hasSpeedAccuracy()) l.speedAccuracyMetersPerSecond.toDouble() else null, at), motion.lyingStill(SystemClock.elapsedRealtime()))
-+            return Location(l).apply {
-+                latitude = out.pos.lat; longitude = out.pos.lon; speed = out.speed.toFloat()
-+                if (l.hasAccuracy()) accuracy = out.accuracy.toFloat()
-+            }.also { lastIn = l.elapsedRealtimeNanos; lastOut = it }
++            val out = shared.next(reading(l, l.elapsedRealtimeNanos / 1_000_000L), motion.lyingStill(SystemClock.elapsedRealtime()))
++            return l.at(out).also { lastIn = l.elapsedRealtimeNanos; lastOut = it }
++        }
++
++        /** The car's position [l], the same way; where the phone says you stand, when it's that place. */
++        fun checkCar(l: Location): Location {
++            val now = SystemClock.elapsedRealtime()
++            val still = motion.lyingStill(now)
++            if (!l.hasSpeed() && still != true) return l
++            val out = car.next(reading(l, now), still)
++            if (car.moving) return l
++            val phone = shared.held?.takeIf { !shared.moving && now - shared.lastAtMs < 120_000L && shared.near(it.pos, out, 30.0) }
++            return l.at(phone?.copy(speed = 0.0) ?: out)
++        }
++
++        /** A network position, or one the phone remembers: see [settle]. */
++        fun settled(l: Location): Location {
++            if (l.hasSpeed() && l.speed > 1f || !l.hasAccuracy()) return l
++            val r = reading(l, l.elapsedRealtimeNanos / 1_000_000L)
++            return shared.settle(r).let { if (it == r) l else l.at(it) }
++        }
++
++        /** Your saved addresses, for both screens. */
++        fun setAddresses(list: List<Address>) { shared.addresses = list; car.addresses = list }
++
++        private fun reading(l: Location, atMs: Long) = Reading(LL(l.latitude, l.longitude), if (l.hasAccuracy()) l.accuracy.toDouble() else 0.0,
++            if (l.hasSpeed()) l.speed.toDouble() else 0.0, if (l.hasSpeedAccuracy()) l.speedAccuracyMetersPerSecond.toDouble() else null, atMs)
++
++        private fun Location.at(r: Reading) = Location(this).apply {
++            latitude = r.pos.lat; longitude = r.pos.lon; speed = r.speed.toFloat()
++            if (hasAccuracy()) accuracy = r.accuracy.toFloat()
 +        }
 +
 +        /** The last position, when it's from the past two minutes: better than what the phone remembers, which can be a rough one. */
@@ -297,6 +454,29 @@ index 00000000..ae72ddb2
 +        fun lyingStill(nowMs: Long): Boolean? = if (judgedAt == 0L || nowMs - judgedAt > 3000L) null else quietSeconds >= 4
 +    }
 +}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Store.kt b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+index 5fb76e20..e61b0e3c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Store.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+@@ -36,7 +36,9 @@ class PlaceStore(private val prefs: Prefs) {
+     private fun same(a: Place, b: Place) = Geo.dist(a.pos, b.pos) < 60
+ 
+     fun slot(name: String): Place? = readOne("place_$name")
+-    fun setSlot(name: String, p: Place) = prefs.put("place_$name", enc(p).toString())
++    fun setSlot(name: String, p: Place) { prefs.put("place_$name", enc(p).toString()); onSaved() }
++    /** Called when Home, Work or a labelled place was saved. */
++    var onSaved: () -> Unit = {}
+ 
+ 
+     /** Your own labelled places, in the order you added them (shown as pills after Home and Work). */
+@@ -61,6 +63,7 @@ class PlaceStore(private val prefs: Prefs) {
+         // (a place saved again keeps the group it was in)
+         val old = customs().firstOrNull { it.label.equals(l, true) || same(it.place, p) }
+         writeCustoms(customs().filterNot { it.label.equals(l, true) || same(it.place, p) } + LabeledPlace(l, p, old?.group.orEmpty(), old?.pinned ?: true))
++        onSaved()
+     }
+ 
+     fun removeCustom(label: String) = writeCustoms(customs().filterNot { it.label == label })
 diff --git a/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt b/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt
 index e01ef061..8ef3cba9 100644
 --- a/app/src/test/kotlin/com/headunit/launcher/NavigationPolicyTest.kt
@@ -327,10 +507,10 @@ index e01ef061..8ef3cba9 100644
  }
 diff --git a/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt b/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
 new file mode 100644
-index 00000000..1109d275
+index 00000000..b813e52d
 --- /dev/null
 +++ b/app/src/test/kotlin/com/headunit/launcher/StandingStillTest.kt
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,119 @@
 +package com.headunit.launcher
 +
 +import org.junit.Assert.assertEquals
@@ -399,6 +579,44 @@ index 00000000..1109d275
 +        repeat(4) { assertEquals(0.0, fix(900.0, 30.0, 0.0).first, 0.0) }
 +        assertEquals(900.0, fix(900.0, 30.0, 0.0).first, 0.0)
 +        assertEquals(400.0, fix(400.0, 40.0, 0.0, gap = 121_000L).first, 0.0)     // the GPS was off
++    }
++
++    private fun north(m: Double) = LL(start.lat + m / 111_195.0, start.lon)
++    /** A house at 0 with its own street at -15 and another one behind it at 15. */
++    private fun atHome() { still.addresses = listOf(StandingStill.Address(start, north(-15.0))) }
++
++    @Test fun atASavedAddressYouStandOnItsOwnStreet() {
++        atHome()
++        for ((at, acc) in listOf(16.0 to 11.0, 20.0 to 16.0, -5.0 to 9.0, 60.0 to 40.0)) {
++            assertEquals(15.0 to 0.0, fix(at, acc, 0.0, gap = 200_000L))
++            assertEquals(north(-15.0).lat, still.settle(StandingStill.Reading(north(at), acc, 0.0, null, t)).pos.lat, 1e-9)
++        }
++        assertEquals(15.0 to 0.0, fix(15.0, 4.0, 0.0, lying = true))
++    }
++
++    @Test fun theStreetIsUsedAsSoonAsItIsKnown() {
++        fix(15.0, 11.0, 0.0)
++        atHome()
++        assertEquals(north(-15.0).lat, still.settle(StandingStill.Reading(north(15.0), 16.0, 0.0, null, t)).pos.lat, 1e-9)
++    }
++
++    @Test fun ridingOffFromASavedAddressIsFollowed() {
++        atHome()
++        fix(16.0, 11.0, 0.0)
++        assertEquals(20.0 to 5.0, fix(20.0, 5.0, 5.0))
++        assertEquals(26.0 to 6.0, fix(26.0, 9.0, 6.0))
++    }
++
++    @Test fun outsideOrFurtherOnTheGpsIsBelieved() {
++        atHome()
++        assertEquals(30.0, fix(30.0, 4.0, 0.0).first, 0.0)
++        assertEquals(90.0, fix(90.0, 10.0, 0.0, gap = 200_000L).first, 0.0)
++    }
++
++    @Test fun aPauseOfTheGpsDoesNotMoveYou() {
++        fix(0.0, 8.0, 0.0)
++        assertEquals(0.0, fix(30.0, 12.0, 0.0, gap = 600_000L).first, 0.0)
++        assertEquals(0.0, fix(25.0, 6.0, 0.0, lying = true).first, 0.0)
 +    }
 +
 +    @Test fun lyingStillIsReadFromTheMotionSensor() {
