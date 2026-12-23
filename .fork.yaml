@@ -47,3 +47,7 @@ patches:
     why: The user prefers the phone's angled road picture of the lanes, and upstream leaves it off the car screen because it made the card too tall.
   - file: 0020-keep-the-turn-card-from-flashing-before-a.patch
     why: The user found the white flashing of the turn card in the last 80 m too much while riding.
+  - file: 0021-only-warn-about-speed-bumps-on-your-own.patch
+    why: The app beeped for speed bumps on the service roads beside the main road the user was riding on.
+  - file: 0022-say-what-each-warning-is-and-a-large-came.patch
+    why: The user couldn't tell what the beeps meant, and wanted every warning spoken, a larger camera card when speeding, and a choice for each.
