@@ -1,0 +1,110 @@
+From c445f39b52d18bb822e9dbe6d9d49f3855078c32 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 20:35:30 +0100
+Subject: [PATCH] fix: take the nearest by riding time, not in a straight line
+
+"The nearest car wash" by voice went to a truck wash 0.7 km away across a canal, 14 minutes round, with a car wash 3 minutes away. The nearest six of a kind or chain are now compared by riding time, and the search waits for a first position.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdndNZPpEAkW7z6thC3
+---
+ .../com/headunit/launcher/ExternalLinks.kt    | 10 ++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 35 ++++++++++++++++++-
+ .../headunit/launcher/ExternalLinksTest.kt    | 14 ++++++++
+ 3 files changed, 58 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index 61a5f00c..1a2123f6 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -56,6 +56,16 @@ object ExternalLinks {
+         return exact.firstOrNull { it.town } ?: exact.firstOrNull() ?: there.firstOrNull()
+     }
+ 
++    /** The places that would do as well as [best] for [query], from [found]: all of the kind asked for ("car wash"), or every branch of
++     *  the same shop. Only [best] when it's a place of its own: a town, an address, or one in the town that was named. */
++    fun alike(query: String, best: Place, found: List<Place>): List<Place> {
++        if (best.town || ',' in query) return listOf(best)
++        val kind = found.filter { it.kind == PlaceKind.ASKED }
++        if (kind.isNotEmpty()) return kind
++        if (best.kind != PlaceKind.PLACE || best.addressKey.isNotEmpty()) return listOf(best)
++        return found.filter { it.kind == PlaceKind.PLACE && !it.town && it.name.trim().equals(best.name.trim(), true) }.ifEmpty { listOf(best) }
++    }
++
+     private val accents = Regex("\\p{M}+")
+     private val notWord = Regex("[^\\p{L}\\p{N}]+")
+     /** [s] as plain lower-case words with a space on both sides, so that whole words can be looked up in it; blank when it has none. */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 5dc0c2ed..ff4e77d4 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -3062,7 +3062,40 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     }
+ 
+     /** The place to take for [q] when there's no list to choose from (a link, a voice assistant), or null when nothing is found. */
+-    private suspend fun findBest(q: String): Place? = try { ExternalLinks.best(q, findPlaces(q)) } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++    private suspend fun findBest(q: String): Place? = try {
++        // (just started: what's near isn't known yet, and the map can still be showing another town)
++        var n = 0
++        while (fix == null && n < 40) { delay(250); n++ }
++        val near = fix?.pos ?: map.center()
++        kotlinx.coroutines.coroutineScope {
++            val people = async { contactPlaces(q, near) }
++            val rest = findPlaces(q, near)
++            val known = people.await()
++            val b = ExternalLinks.best(q, ContactSearch.merge(q, typed = false, known, rest))
++            if (b == null || near == null || b in known) b else soonest(near, ExternalLinks.alike(q, b, rest))
++        }
++    } catch (e: kotlinx.coroutines.CancellationException) { throw e } catch (e: Exception) { null }
++
++    /**
++     * The one of [places] you're at soonest from [here]: the nearest in a straight line can be across a canal, a quarter of an hour
++     * round (a truck wash 0.7 km away was 14 minutes, a car wash at 1.1 km 3). The nearest few are asked about, one by one:
++     * TomTom allows about five requests a second, and the route itself comes straight after. Without an answer it's the nearest.
++     */
++    private suspend fun soonest(here: LL, places: List<Place>): Place? {
++        val few = places.sortedBy { Geo.dist(here, it.pos) }.take(6)
++        if (few.size < 2 || !online()) return few.firstOrNull()
++        val took = HashMap<Place, Double>()
++        kotlinx.coroutines.withTimeoutOrNull(6_000L) {
++            if (hasMapbox) withContext(Dispatchers.IO) { MapboxRest.matrix(mbToken, here, few.map { it.pos }) }.forEachIndexed { i, t -> if (t != null) took[few[i]] = t.first }
++            else for (p in few) {
++                val at = android.os.SystemClock.elapsedRealtime()
++                val t = withContext(Dispatchers.IO) { try { netRoutes(here, p.pos, false, quick = true).firstOrNull()?.time } catch (e: Exception) { null } } ?: break
++                took[p] = t.toDouble()
++                delay((300L - (android.os.SystemClock.elapsedRealtime() - at)).coerceAtLeast(0L))
++            }
++        }
++        return few.filter { it in took }.minByOrNull { took.getValue(it) } ?: few.first()
++    }
+ 
+     private fun homeOrWork(q: String) = q.trim().let { it.equals("home", true) || it.equals("work", true) }
+ 
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 65e66d93..4dff7b49 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -105,6 +105,20 @@ class ExternalLinksTest {
+         assertNull(ExternalLinks.best("Zeist", emptyList()))
+     }
+ 
++    @Test fun placesThatWouldDoAsWell() {
++        fun p(name: String, lat: Double, kind: PlaceKind = PlaceKind.PLACE, town: Boolean = false) = Place(name, "", LL(lat, 5.0), town = town, kind = kind)
++        val truck = p("Truck Wash", 52.0, PlaceKind.ASKED); val ls = p("LS Carwash", 52.01, PlaceKind.ASKED); val named = p("Carwash", 52.2)
++        assertEquals(listOf(truck, ls), ExternalLinks.alike("carwash", named, listOf(truck, ls, named)))
++        val a = p("Albert Heijn", 52.0); val b = p("albert heijn", 52.1); val other = p("Albert Heijn to go", 52.0)
++        assertEquals(listOf(a, b), ExternalLinks.alike("Albert Heijn", a, listOf(a, other, b)))
++        // (a town in the query, a town itself or a house: that one)
++        assertEquals(listOf(b), ExternalLinks.alike("Albert Heijn, Ermelo", b, listOf(a, b)))
++        val doorn = p("Doorn", 52.0, town = true)
++        assertEquals(listOf(doorn), ExternalLinks.alike("Doorn", doorn, listOf(doorn, p("Doorn", 52.3))))
++        val house = p("12 Kerkstraat", 52.0)
++        assertEquals(listOf(house), ExternalLinks.alike("Kerkstraat 12", house, listOf(house, p("12 Kerkstraat", 52.4))))
++    }
++
+     @Test fun takesThePlaceInTheTownThatWasNamed() {
+         fun p(name: String, sub: String) = Place(name, sub, LL(52.0, 5.0))
+         val zeist = p("Dam Square Amsterdam", "Woudenbergseweg 54, 3707 HX Zeist"); val shop = p("Gassan Dam Square", "Rokin 1, 1012 KK Amsterdam")
+-- 
+2.56.1
+

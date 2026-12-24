@@ -73,3 +73,5 @@ patches:
     why: A new stop always went last, so a stop just ahead on a trip that already had one further on sent the user there and back again.
   - file: 0033-go-where-a-link-asks-not-on-with-the-tri.patch
     why: A destination given by voice within 4 minutes of an earlier trip was ignored, and the app carried on with the old trip instead.
+  - file: 0034-take-the-nearest-by-riding-time-not-in-a.patch
+    why: Asked by voice for the nearest car wash, the app went to one 0.7 km away in a straight line but 14 minutes round over the canal, with one 3 minutes away.
