@@ -1,4 +1,4 @@
-From 6df6648302b7ace645b6b23ec836932f2236ed7b Mon Sep 17 00:00:00 2001
+From e8dc293491a1281dd8c5df050b92d6c3d990cae7 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Thu, 24 Dec 2026 19:11:56 +0100
 Subject: [PATCH] feat: find every place of the kind you type
@@ -11,18 +11,18 @@ name and nearest first, also for "See all locations" and adding a stop.
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01NfuJdjZ6kW12BHfkXqZXNi
 ---
- .../main/kotlin/com/headunit/launcher/Geo.kt  | 34 ++++++++++++++++
+ .../main/kotlin/com/headunit/launcher/Geo.kt  | 35 ++++++++++++++++
  .../kotlin/com/headunit/launcher/NavEngine.kt | 40 +++++++++++++++----
- .../com/headunit/launcher/PlaceKinds.kt       | 14 ++++++-
+ .../com/headunit/launcher/PlaceKinds.kt       | 32 ++++++++++++++-
  .../com/headunit/launcher/ui/ChainPanel.kt    |  4 +-
- .../com/headunit/launcher/PlaceKindsTest.kt   |  7 ++++
- 5 files changed, 88 insertions(+), 11 deletions(-)
+ .../com/headunit/launcher/PlaceKindsTest.kt   | 13 ++++++
+ 5 files changed, 113 insertions(+), 11 deletions(-)
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
-index be1a723b..d973e070 100644
+index be1a723b..5687384e 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
-@@ -331,6 +331,40 @@ object TomTomRest {
+@@ -331,6 +331,41 @@ object TomTomRest {
          return out
      }
  
@@ -35,6 +35,7 @@ index be1a723b..d973e070 100644
 +     */
 +    fun categoryOf(key: String, q: String): Int? {
 +        val word = q.trim().lowercase()
++        PlaceKinds.category(word)?.let { return it }
 +        if (word.length < 3 || word.any { it.isDigit() || it == ',' }) return null
 +        val lang = searchLang()
 +        categories["$lang $word"]?.let { return it.takeIf { c -> c > 0 } }
@@ -185,7 +186,7 @@ index 4500c406..7c7dde83 100644
              }
              val from = fix?.pos ?: ahead.first()
 diff --git a/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
-index 44cc7f8b..62e6a0e0 100644
+index 44cc7f8b..d0ec38b9 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
 @@ -1,7 +1,8 @@
@@ -198,7 +199,7 @@ index 44cc7f8b..62e6a0e0 100644
  
  /**
   * Keeps bus stops and bare streets from passing for the place you meant: a stop is often named after the estate or village beside
-@@ -16,6 +17,17 @@ object PlaceKinds {
+@@ -16,6 +17,35 @@ object PlaceKinds {
      }
      private val NOT_ROADS = setOf("services", "rest_area", "motorway_junction", "traffic_signals", "crossing", "speed_camera", "street_lamp")
  
@@ -207,11 +208,29 @@ index 44cc7f8b..62e6a0e0 100644
 +     * the start of one: "super" is still being typed, and "car" could be anything.
 +     */
 +    fun means(typed: String, name: String): Boolean {
-+        fun plain(s: String) = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).lowercase().filter { it.isLetterOrDigit() }
 +        val t = plain(typed); val n = plain(name)
 +        if (t.length < 3 || n.isEmpty()) return false
 +        return t == n || t.length >= 5 && kotlin.math.abs(t.length - n.length) <= 2 && t.commonPrefixWith(n).length >= t.length - 2
 +    }
++
++    private fun plain(s: String) = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).lowercase().filter { it.isLetterOrDigit() }
++
++    /**
++     * TomTom's category for an everyday word that its own search takes for a name, or null: "autowasstraat" only found the car
++     * washes with that word in their name, 22 km away, and not the ones around the corner.
++     */
++    fun category(typed: String): Int? = WORDS[plain(typed)]
++    private val WORDS = mapOf(
++        9155 to "autowasstraat wasstraat autowasbox wasbox autowasplaats", // car wash
++        7309 to "snellaadstation snellader snellaadpaal", // charging station
++        7369 to "parkeerplaats", // open car park
++        7310 to "autogarage", // car repairs
++        7315015 to "frietkraam friettent patatkraam", // fast food
++        9361027 to "barbier", // hairdresser
++        9361051 to "drogisterij", // chemist's
++        9361064 to "dierenwinkel", // pet shop
++        9932005 to "wc", // public toilet
++    ).flatMap { (id, words) -> words.split(' ').map { it to id } }.toMap()
 +
      /** The line under a result: a stop says that it's one. */
      fun sub(kind: PlaceKind, sub: String): String = if (kind == PlaceKind.STOP) labelled(L.t("Bus or tram stop"), sub) else sub
@@ -239,10 +258,10 @@ index 9d76e476..ee87a9c8 100644
                  val dist = Geo.fmtDist(if (s.road >= 0) s.road else s.dist, engine.imperial)
                  val extra = if ((view.forStop || engine.chainSort == "route") && s.detour >= 0) L.t("+{0} min", mins(s.detour)) else null
 diff --git a/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
-index 1ce2a4ec..4ce77e20 100644
+index 1ce2a4ec..1d53a0f5 100644
 --- a/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
 +++ b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
-@@ -26,6 +26,13 @@ class PlaceKindsTest {
+@@ -26,6 +26,19 @@ class PlaceKindsTest {
          assertEquals(listOf(estate, stop), PlaceKinds.stopsLast("Busken Huetstraat", listOf(stop, estate)))
      }
  
@@ -251,6 +270,12 @@ index 1ce2a4ec..4ce77e20 100644
 +            assertEquals(typed, true, PlaceKinds.means(typed, name))
 +        for ((typed, name) in listOf("car" to "Car Dealer", "super" to "Superstore", "parkeren" to "Park", "station" to "Police Station", "ba" to "Ba"))
 +            assertEquals(typed, false, PlaceKinds.means(typed, name))
++    }
++
++    @Test fun knowsEverydayWordsTomTomTakesForNames() {
++        for (q in listOf("autowasstraat", "Wasstraat", " auto wasstraat ")) assertEquals(q, 9155, PlaceKinds.category(q))
++        assertEquals(9361051, PlaceKinds.category("drogisterij"))
++        for (q in listOf("Wasstraat Ommen", "Jumbo", "")) assertNull(q, PlaceKinds.category(q))
 +    }
 +
      @Test fun findsTheHouseNumber() {
