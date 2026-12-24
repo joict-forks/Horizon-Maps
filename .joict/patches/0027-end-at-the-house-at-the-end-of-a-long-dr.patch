@@ -1,0 +1,108 @@
+From f41777bfd62c7aa750537a66a1bbe0f9e4bdef15 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 18:37:57 +0100
+Subject: [PATCH] fix: end at the house at the end of a long drive
+
+---
+ .../kotlin/com/headunit/launcher/Entrances.kt | 22 +++++++++++++
+ .../main/kotlin/com/headunit/launcher/Geo.kt  | 10 +++---
+ .../com/headunit/launcher/EntrancesTest.kt    | 31 +++++++++++++++++++
+ 3 files changed, 58 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/Entrances.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/EntrancesTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Entrances.kt b/app/src/main/kotlin/com/headunit/launcher/Entrances.kt
+new file mode 100644
+index 00000000..b9615633
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/Entrances.kt
+@@ -0,0 +1,22 @@
++package com.headunit.launcher
++
++/**
++ * Which of an address's entrances a route should end at. The main one, as a rule: the address point itself can be nearer a road
++ * behind the house. But at the end of a long drive the main entrance is where the drive leaves the public road, so when it's
++ * [FAR] metres or more from the building, one beside the building is used instead.
++ */
++object Entrances {
++    class Door(val pos: LL, val main: Boolean)
++
++    /** An entrance further off than this isn't this address's. */
++    private const val REACH = 200.0
++    private const val FAR = 50.0
++
++    /** The entrance to use for the building at [spot], or null to go by the building itself. */
++    fun pick(spot: LL, doors: List<Door>): LL? {
++        val near = doors.filter { Geo.dist(spot, it.pos) <= REACH }
++        val usual = near.firstOrNull { it.main } ?: near.firstOrNull() ?: return null
++        if (Geo.dist(spot, usual.pos) < FAR) return usual.pos
++        return near.minByOrNull { Geo.dist(spot, it.pos) }?.pos?.takeIf { Geo.dist(spot, it) < FAR }
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index 985edc54..e18fd7df 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -290,17 +290,17 @@ object TomTomRest {
+             }
+             // the address's entrance on its street, when TomTom gives one: the address point itself can be in the middle of the
+             // plot, nearer a road behind the house than the one it's on
+-            var at = LL(pos.getDouble("lat"), pos.getDouble("lon")); var onStreet = false
++            val spot = LL(pos.getDouble("lat"), pos.getDouble("lon"))
++            val doors = ArrayList<Entrances.Door>()
+             val eps = x.optJSONArray("entryPoints")
+             if (eps != null) for (e in 0 until eps.length()) {
+                 val ep = eps.optJSONObject(e) ?: continue
+                 val ppos = ep.optJSONObject("position") ?: continue
+                 val la = ppos.optDouble("lat"); val lo = ppos.optDouble("lon")
+-                if (la.isNaN() || lo.isNaN() || Geo.dist(at, LL(la, lo)) > 200.0) continue
+-                if (!onStreet || ep.optString("type") == "main") { at = LL(la, lo); onStreet = true }
+-                if (ep.optString("type") == "main") break
++                if (!la.isNaN() && !lo.isNaN()) doors += Entrances.Door(LL(la, lo), ep.optString("type") == "main")
+             }
+-            val p = Place(name, sub, at, poi?.optString("url").orEmpty(), onStreet, town = x.optString("entityType").startsWith("Municipality"))
++            val door = Entrances.pick(spot, doors)
++            val p = Place(name, sub, door ?: spot, poi?.optString("url").orEmpty(), door != null, town = x.optString("entityType").startsWith("Municipality"))
+             if (out.none { it.name == p.name && Geo.dist(it.pos, p.pos) < 60 }) out += p
+         }
+     }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/EntrancesTest.kt b/app/src/test/kotlin/com/headunit/launcher/EntrancesTest.kt
+new file mode 100644
+index 00000000..921f0c90
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/EntrancesTest.kt
+@@ -0,0 +1,31 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class EntrancesTest {
++    // an estate in the woods: the house, the end of its drive on the main road 88 m off, and the door beside the house
++    private val house = LL(52.299995, 5.70588)
++    private val road = Entrances.Door(LL(52.30078, 5.70577), true)
++    private val beside = Entrances.Door(LL(52.29997, 5.70602), false)
++
++    @Test fun `a long drive ends at the house`() {
++        assertEquals(beside.pos, Entrances.pick(house, listOf(road, beside)))
++        assertEquals(beside.pos, Entrances.pick(house, listOf(beside, road)))
++    }
++
++    @Test fun `only an entrance far off leaves the house itself`() = assertNull(Entrances.pick(house, listOf(road)))
++
++    @Test fun `an ordinary house keeps its main entrance, also with a nearer one behind it`() {
++        val front = Entrances.Door(LL(52.30028, 5.70588), true)
++        assertEquals(front.pos, Entrances.pick(house, listOf(beside, front)))
++    }
++
++    @Test fun `none, or one that belongs elsewhere`() {
++        assertNull(Entrances.pick(house, emptyList()))
++        assertNull(Entrances.pick(house, listOf(Entrances.Door(LL(52.3030, 5.70588), true))))
++    }
++
++    @Test fun `without a main one the first is used`() = assertEquals(beside.pos, Entrances.pick(house, listOf(beside)))
++}
+-- 
+2.56.1
+

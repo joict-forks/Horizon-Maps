@@ -1,0 +1,306 @@
+From 0759123009250f0fe9700a85036ee64c3fb47120 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 18:44:49 +0100
+Subject: [PATCH] feat: tell bus stops and bare streets from the place you
+ meant
+
+A bus stop named after an estate looked just like the estate, and a
+search for a house could give only a point on its street, hundreds of
+metres away. Stops now say so and come last unless you ask for one. When
+the search only knows the street, OpenStreetMap is asked for the house,
+and the street says that it is only that.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdjZ6kW12BHfkXqZXNi
+---
+ .../main/kotlin/com/headunit/launcher/Geo.kt  | 26 +++++--
+ .../main/kotlin/com/headunit/launcher/I18n.kt |  4 ++
+ .../kotlin/com/headunit/launcher/Mapbox.kt    |  3 +-
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 15 ++++-
+ .../com/headunit/launcher/PlaceKinds.kt       | 67 +++++++++++++++++++
+ .../com/headunit/launcher/PlaceKindsTest.kt   | 57 ++++++++++++++++
+ 6 files changed, 162 insertions(+), 10 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index e18fd7df..be1a723b 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -28,7 +28,9 @@ data class Step(val off: Double, val maneuver: String, val street: String, val m
+  */
+ data class Place(val name: String, val sub: String, val pos: LL, val web: String = "", val onStreet: Boolean = false,
+     /** A town, village or part of one, rather than something in it with the same name. */
+-    val town: Boolean = false) {
++    val town: Boolean = false,
++    /** A bus stop or a bare street, rather than a place or an address (not saved with favourites). */
++    val kind: PlaceKind = PlaceKind.PLACE) {
+     /** "28 wrengardens" for "28 Wren Gardens, Alder Holt": the house number and street, to tell one address from two. Blank when not an address. */
+     // (worked out once per place: search results are compared with each other many times as you type)
+     val addressKey: String by lazy {
+@@ -300,7 +302,8 @@ object TomTomRest {
+                 if (!la.isNaN() && !lo.isNaN()) doors += Entrances.Door(LL(la, lo), ep.optString("type") == "main")
+             }
+             val door = Entrances.pick(spot, doors)
+-            val p = Place(name, sub, door ?: spot, poi?.optString("url").orEmpty(), door != null, town = x.optString("entityType").startsWith("Municipality"))
++            val p = Place(name, sub, door ?: spot, poi?.optString("url").orEmpty(), door != null, town = x.optString("entityType").startsWith("Municipality"),
++                kind = if (x.optString("type") == "Street") PlaceKind.STREET else PlaceKind.PLACE)
+             if (out.none { it.name == p.name && Geo.dist(it.pos, p.pos) < 60 }) out += p
+         }
+     }
+@@ -405,8 +408,7 @@ object TomTomRest {
+             val arr = JSONArray(get(url))
+             for (i in 0 until arr.length()) {
+                 val x = arr.getJSONObject(i)
+-                val disp = x.optString("display_name")
+-                val p = Place(x.optString("name").ifBlank { disp.substringBefore(',') }, disp.substringAfter(", ", ""), LL(x.getDouble("lat"), x.getDouble("lon")))
++                val p = OsmSearch.nominatim(x)
+                 if (out.none { Geo.dist(it.pos, p.pos) < 60 }) out += p
+             }
+         } catch (e: Exception) { }
+@@ -1088,7 +1090,8 @@ object OsmSearch {
+                 if (name.isBlank()) continue
+                 val sub = listOf(if (name != street) street else "", pr.optString("city").takeIf { it != name } ?: "", pr.optString("postcode"),
+                     pr.optString("county").takeIf { pr.optString("city").isBlank() } ?: "").filter { it.isNotBlank() }.joinToString(", ")
+-                val p = Place(name, sub, LL(co.getDouble(1), co.getDouble(0)))
++                val kind = PlaceKinds.osm(pr.optString("osm_key"), pr.optString("osm_value"))
++                val p = Place(name, PlaceKinds.sub(kind, sub), LL(co.getDouble(1), co.getDouble(0)), kind = kind)
+                 if (out.none { it.name == p.name && Geo.dist(it.pos, p.pos) < 60 }) out += p
+             }
+         } catch (e: Exception) { refused(e) }
+@@ -1105,8 +1108,7 @@ object OsmSearch {
+             anyOk = true
+             for (i in 0 until arr.length()) {
+                 val x = arr.getJSONObject(i)
+-                val disp = x.optString("display_name")
+-                val p = Place(x.optString("name").ifBlank { disp.substringBefore(',') }, disp.substringAfter(", ", ""), LL(x.getDouble("lat"), x.getDouble("lon")))
++                val p = OsmSearch.nominatim(x)
+                 if (out.none { Geo.dist(it.pos, p.pos) < 60 }) out += p
+             }
+         } catch (e: Exception) { refused(e) }
+@@ -1115,6 +1117,16 @@ object OsmSearch {
+         return out
+     }
+ 
++    /** A result of Nominatim. A house has no name there, only "97a, Long Street, Town": it's called "97a Long Street", as elsewhere. */
++    fun nominatim(x: JSONObject): Place {
++        val parts = x.optString("display_name").split(", ")
++        val kind = PlaceKinds.osm(x.optString("category"), x.optString("type"))
++        val own = x.optString("name")
++        val house = own.isBlank() && parts.size > 2 && parts[0].firstOrNull()?.isDigit() == true
++        val name = if (house) parts[0] + " " + parts[1] else own.ifBlank { parts[0] }
++        return Place(name, PlaceKinds.sub(kind, parts.drop(if (house) 2 else 1).joinToString(", ")), LL(x.getDouble("lat"), x.getDouble("lon")), kind = kind)
++    }
++
+     private fun refused(e: Exception) {
+         val m = e.message ?: return
+         if (m.startsWith("HTTP 429") || m.startsWith("HTTP 403") || m.startsWith("HTTP 509")) restUntil = System.currentTimeMillis() + 10 * 60_000L
+diff --git a/app/src/main/kotlin/com/headunit/launcher/I18n.kt b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+index 5e56b323..dea05afc 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/I18n.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+@@ -1049,6 +1049,8 @@ object L {
+         "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Met de app gesloten rekent hij vanaf waar u nu bent. Sta locatie altijd toe om te rekenen vanaf waar u dan bent.", "Bei geschlossener App zählt Ihr jetziger Standort. Erlauben Sie den Standort immer, damit der dann aktuelle zählt.", "Application fermée, le calcul part d'où vous êtes maintenant. Autorisez toujours la position pour partir d'où vous serez alors.", "Con la aplicación cerrada, cuenta desde donde está ahora. Permita siempre la ubicación para contar desde donde esté entonces."),
+         "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Meldingen staan uit voor deze app, dus hij kan u niet waarschuwen. Zet ze aan in de instellingen van de telefoon.", "Benachrichtigungen sind für diese App aus, daher kann sie nicht erinnern. Schalten Sie sie in den Telefoneinstellungen ein.", "Les notifications sont désactivées pour cette application : elle ne peut pas vous prévenir. Activez-les dans les réglages du téléphone.", "Las notificaciones están desactivadas para esta aplicación y no puede avisarle. Actívelas en los ajustes del teléfono."),
+         "Time to leave: alarm" to listOf("Tijd om te vertrekken: wekker", "Zeit loszufahren: Alarm", "Heure de partir : alarme", "Hora de salir: alarma"),
++        "Bus or tram stop" to listOf("Bus- of tramhalte", "Bus- oder Straßenbahnhaltestelle", "Arrêt de bus ou de tram", "Parada de autobús o tranvía"),
++        "Street only, not the house" to listOf("Alleen de straat, niet het huis", "Nur die Straße, nicht das Haus", "Rue seulement, pas la maison", "Solo la calle, no la casa"),
+         "Nearly time to leave" to listOf("Bijna tijd om te vertrekken", "Bald Zeit loszufahren", "Bientôt l'heure de partir", "Casi hora de salir"),
+         "Time to leave: after the alarm" to listOf("Tijd om te vertrekken: na de wekker", "Zeit loszufahren: nach dem Alarm", "Heure de partir : après l'alarme", "Hora de salir: después de la alarma"),
+         "Large camera card" to listOf("Grote flitserkaart", "Große Blitzerkarte", "Grande carte radar", "Tarjeta de radar grande"),
+@@ -2843,6 +2845,8 @@ object L {
+         "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Con l'app chiusa conta da dove sei ora. Consenti sempre la posizione per contare da dove sarai allora.", "Com a app fechada, conta a partir de onde está agora. Permita sempre a localização para contar de onde estiver então.", "Przy zamkniętej aplikacji liczy od miejsca, w którym jesteś teraz. Zezwól na lokalizację zawsze, aby liczyć od miejsca, w którym wtedy będziesz."),
+         "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Le notifiche sono disattivate per questa app, quindi non può avvisarti. Attivale nelle impostazioni del telefono.", "As notificações estão desligadas para esta app, por isso não pode avisar. Ligue-as nas definições do telefone.", "Powiadomienia tej aplikacji są wyłączone, więc nie może przypomnieć. Włącz je w ustawieniach telefonu."),
+         "Time to leave: alarm" to listOf("Ora di partire: sveglia", "Hora de partir: alarme", "Czas jechać: alarm"),
++        "Bus or tram stop" to listOf("Fermata di autobus o tram", "Paragem de autocarro ou elétrico", "Przystanek autobusowy lub tramwajowy"),
++        "Street only, not the house" to listOf("Solo la via, non la casa", "Só a rua, não a casa", "Tylko ulica, nie dom"),
+         "Nearly time to leave" to listOf("Quasi ora di partire", "Quase hora de partir", "Zaraz czas jechać"),
+         "Time to leave: after the alarm" to listOf("Ora di partire: dopo la sveglia", "Hora de partir: depois do alarme", "Czas jechać: po alarmie"),
+         "School ahead: {0}" to listOf("Scuola più avanti: {0}", "Escola à frente: {0}", "Szkoła przed tobą: {0}"),
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Mapbox.kt b/app/src/main/kotlin/com/headunit/launcher/Mapbox.kt
+index a8f8da71..65c43de3 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Mapbox.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Mapbox.kt
+@@ -1057,8 +1057,7 @@ object MapboxRest {
+             val arr = JSONArray(get(url, 8000, 10000))
+             for (i in 0 until arr.length()) {
+                 val x = arr.getJSONObject(i)
+-                val disp = x.optString("display_name")
+-                addOne(Place(x.optString("name").ifBlank { disp.substringBefore(',') }, disp.substringAfter(", ", ""), LL(x.getDouble("lat"), x.getDouble("lon"))))
++                addOne(OsmSearch.nominatim(x))
+             }
+         } catch (e: Exception) { }
+         return out
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 2c717866..4500c406 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -688,7 +688,20 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** Counts searches: each new one makes the one before it stale, so it stops instead of finishing lookups nobody will see. */
+     @Volatile private var searchGen = 0L
+ 
++    /**
++     * The online search. When it has the street but not the house number asked for, OpenStreetMap is asked for the house, which
++     * then comes first: the point of a street can be hundreds of metres from it.
++     */
+     private fun netGeocode(country: String, q: String, near: LL?, typed: Boolean = false, gen: Long = -1L): List<Place> {
++        val found = askGeocode(country, q, near, typed, gen)
++        if (osmOnly || gen >= 0 && gen != searchGen) return found
++        val num = PlaceKinds.missingNumber(q, found) ?: return found
++        // (typed: only the service that allows searching as you type)
++        val more = try { OsmSearch.geocode(country, q, near, typed = true) } catch (e: Exception) { if (e is kotlinx.coroutines.CancellationException) throw e; return found }
++        return PlaceKinds.houses(q, num, found, more) + found
++    }
++
++    private fun askGeocode(country: String, q: String, near: LL?, typed: Boolean, gen: Long): List<Place> {
+         // (gen -1: a search that isn't replaced by typing, a voice command or a route to a named place, so it's never stale)
+         val stale = { gen >= 0 && gen != searchGen }
+         // search follows Keys & accounts > Routes, search and traffic > Use (the separate "Search with" setting was folded into
+@@ -2895,7 +2908,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // come before the street or shop down the road (TheDMAl #327). Gently, so a place asked for by its town still comes first
+         fun farBy(p: Place): Int { val km = d(p) / 1000.0; return when { near == null || km < 30 -> 0; km < 150 -> 3; km < 500 -> 6; else -> 10 } }
+         val rest = all.filter { !strong(it.first) }.sortedBy { if (it.second < 1000) it.second + farBy(it.first) else it.second }
+-        return (top + rest).map { it.first }.take(15)
++        return PlaceKinds.markStreets(q, PlaceKinds.stopsLast(q, (top + rest).map { it.first })).take(15)
+     }
+ 
+     /**
+diff --git a/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
+new file mode 100644
+index 00000000..44cc7f8b
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
+@@ -0,0 +1,67 @@
++package com.headunit.launcher
++
++/** What a search result is, as far as it matters for telling results apart. */
++enum class PlaceKind { PLACE, STOP, STREET }
++
++/**
++ * Keeps bus stops and bare streets from passing for the place you meant: a stop is often named after the estate or village beside
++ * it, and a street found for an address with a house number can be hundreds of metres from the house.
++ */
++object PlaceKinds {
++    /** The kind of an OpenStreetMap result, from its main tag ("highway" = "bus_stop"). */
++    fun osm(key: String, value: String): PlaceKind = when {
++        value == "bus_stop" || value == "tram_stop" || key == "public_transport" && (value == "platform" || value == "stop_position") -> PlaceKind.STOP
++        key == "highway" && value !in NOT_ROADS -> PlaceKind.STREET
++        else -> PlaceKind.PLACE
++    }
++    private val NOT_ROADS = setOf("services", "rest_area", "motorway_junction", "traffic_signals", "crossing", "speed_camera", "street_lamp")
++
++    /** The line under a result: a stop says that it's one. */
++    fun sub(kind: PlaceKind, sub: String): String = if (kind == PlaceKind.STOP) labelled(L.t("Bus or tram stop"), sub) else sub
++
++    private fun labelled(label: String, sub: String) = if (sub.isBlank()) label else "$label · $sub"
++
++    private val STOP_ASKED = Regex("(^|[^\\p{L}])(bus|tram|\\p{L}*halte|\\p{L}*haltestelle|stop|arrêt|parada|fermata|paragem|przystanek)([^\\p{L}]|$)", RegexOption.IGNORE_CASE)
++
++    /** Stops after everything else, unless [q] asks for one. */
++    fun stopsLast(q: String, list: List<Place>): List<Place> =
++        if (STOP_ASKED.containsMatchIn(q)) list else list.filter { it.kind != PlaceKind.STOP } + list.filter { it.kind == PlaceKind.STOP }
++
++    private val NUMBER = Regex("(?<![\\p{L}\\d])(\\d{1,5})(?:\\s?-?\\s?(\\p{L}))?(?![\\p{L}\\d])")
++    // (a Dutch postcode, "3852 PT": its digits aren't a house number)
++    private val POSTCODE = Regex("(?<![\\p{L}\\d])\\d{4}\\s?[A-Za-z]{2}(?![\\p{L}\\d])")
++
++    private fun numbers(s: String): List<String> =
++        NUMBER.findAll(POSTCODE.replace(s, " ")).map { (it.groupValues[1] + it.groupValues[2]).lowercase() }.toList()
++
++    /** The house number in [q] ("97a" for "Sandbergweg 97 A, Ermelo"), or null when it has none. */
++    fun houseNumber(q: String): String? = if (q.any { it.isLetter() }) numbers(q).firstOrNull() else null
++
++    private fun has(p: Place, num: String) = num in numbers(p.name) || num in numbers(p.sub)
++
++    /** The house number asked for in [q] when [found] has the street but not the house, else null. */
++    fun missingNumber(q: String, found: List<Place>): String? {
++        val num = houseNumber(q) ?: return null
++        // (a street with the number in its own name, "Plein 1944", is what was asked for)
++        return num.takeIf { found.any { it.kind == PlaceKind.STREET } && found.none { has(it, num) } }
++    }
++
++    /** Those of [others] that are house [num] on a street that [found] has, near enough to be that street. */
++    fun houses(q: String, num: String, found: List<Place>, others: List<Place>): List<Place> {
++        val asked = words(q)
++        val streets = found.filter { it.kind == PlaceKind.STREET }
++        return others.filter { o ->
++            num in numbers(o.name) && words(o.name).any { it in asked } && streets.any { Geo.dist(it.pos, o.pos) < 5000.0 }
++        }
++    }
++
++    private fun words(s: String): Set<String> =
++        java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replace(Regex("\\p{M}+"), "").lowercase()
++            .split(Regex("[^\\p{L}]+")).filter { it.length >= 4 }.toSet()
++
++    /** With a house number in [q], the streets say that they are only that. */
++    fun markStreets(q: String, list: List<Place>): List<Place> {
++        val num = houseNumber(q) ?: return list
++        return list.map { p -> if (p.kind == PlaceKind.STREET && !has(p, num)) p.copy(sub = labelled(L.t("Street only, not the house"), p.sub)) else p }
++    }
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
+new file mode 100644
+index 00000000..1ce2a4ec
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
+@@ -0,0 +1,57 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Test
++
++class PlaceKindsTest {
++    private val here = LL(52.3008, 5.7060)
++    private val street = Place("Jonkheer Doctor C.J. Sandbergweg, 3852 PT Ermelo", "Nederland", here, kind = PlaceKind.STREET)
++    private val house = Place("97a Jhr. Dr. C.J. Sandbergweg", "Ermelo, 3852 PT", LL(52.29999, 5.7059))
++
++    @Test fun kindsFromOpenStreetMap() {
++        assertEquals(PlaceKind.STOP, PlaceKinds.osm("highway", "bus_stop"))
++        assertEquals(PlaceKind.STOP, PlaceKinds.osm("railway", "tram_stop"))
++        assertEquals(PlaceKind.STREET, PlaceKinds.osm("highway", "residential"))
++        assertEquals(PlaceKind.PLACE, PlaceKinds.osm("highway", "services"))
++        assertEquals(PlaceKind.PLACE, PlaceKinds.osm("railway", "station"))
++    }
++
++    @Test fun aStopComesAfterThePlaceItsNamedAfter() {
++        val stop = Place("Ullerberg", "", here, kind = PlaceKind.STOP)
++        val estate = Place("Landgoed Ullerberg", "", here)
++        assertEquals(listOf(estate, stop), PlaceKinds.stopsLast("Ullerberg", listOf(stop, estate)))
++        assertEquals(listOf(stop, estate), PlaceKinds.stopsLast("bushalte Ullerberg", listOf(stop, estate)))
++        assertEquals(listOf(stop, estate), PlaceKinds.stopsLast("Ullerberg bus stop", listOf(stop, estate)))
++        assertEquals(listOf(estate, stop), PlaceKinds.stopsLast("Busken Huetstraat", listOf(stop, estate)))
++    }
++
++    @Test fun findsTheHouseNumber() {
++        assertEquals("97a", PlaceKinds.houseNumber("Sandbergweg 97a Ermelo"))
++        assertEquals("97a", PlaceKinds.houseNumber("Sandbergweg 97 A, 3852 PT Ermelo"))
++        assertEquals("28", PlaceKinds.houseNumber("28 Wren Gardens"))
++        assertEquals("5", PlaceKinds.houseNumber("Hauptstraße 5, 10115 Berlin"))
++        assertNull(PlaceKinds.houseNumber("3852 PT Ermelo"))
++        assertNull(PlaceKinds.houseNumber("A28"))
++        assertNull(PlaceKinds.houseNumber("Sandbergweg"))
++    }
++
++    @Test fun noticesThatOnlyTheStreetWasFound() {
++        assertEquals("97a", PlaceKinds.missingNumber("Sandbergweg 97a", listOf(street)))
++        assertNull(PlaceKinds.missingNumber("Sandbergweg 97a", listOf(street, house)))
++        assertNull(PlaceKinds.missingNumber("Sandbergweg", listOf(street)))
++        assertNull(PlaceKinds.missingNumber("Plein 1944", listOf(Place("Plein 1944, Nijmegen", "", here, kind = PlaceKind.STREET))))
++    }
++
++    @Test fun takesOnlyThatHouseOnThatStreet() {
++        val otherNumber = house.copy(name = "9 Jhr. Dr. C.J. Sandbergweg")
++        val otherStreet = house.copy(name = "97a Dorpsstraat")
++        val farAway = house.copy(pos = LL(51.5, 5.4))
++        assertEquals(listOf(house), PlaceKinds.houses("Sandbergweg 97a", "97a", listOf(street), listOf(otherNumber, otherStreet, farAway, house)))
++    }
++
++    @Test fun marksTheStreetOnlyWhenAHouseWasAskedFor() {
++        assertEquals("Street only, not the house · Nederland", PlaceKinds.markStreets("Sandbergweg 97a", listOf(street)).single().sub)
++        assertEquals(listOf(street), PlaceKinds.markStreets("Sandbergweg Ermelo", listOf(street)))
++    }
++}
+-- 
+2.56.1
+

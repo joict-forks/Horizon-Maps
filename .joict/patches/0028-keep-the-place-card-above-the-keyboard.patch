@@ -1,0 +1,29 @@
+From d9742d357d4dd6518c66fea2b84992d1ee723a65 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 18:37:57 +0100
+Subject: [PATCH] fix: keep the place card above the keyboard
+
+---
+ app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 50d4e3e7..416cf882 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -884,9 +884,10 @@ private fun MapScreen(engine: NavEngine, onSettings: () -> Unit) {
+             // map moved so the place shows in the rest of the screen. Above everything else, so nothing covers its buttons
+             // (its outline goes to the map, which centres the place in what's left clear)
+             val hereRep = Modifier.onGloballyPositioned { val r = it.boundsInParent(); engine.setHereRect(r.left / boxW, r.top / boxH, r.right / boxW, r.bottom / boxH) }
+-            if (narrow) Box(Modifier.align(Alignment.BottomCenter).zIndex(8f).padding(16.dp).fillMaxWidth().then(hereRep)) {
++            // (above the keyboard, which comes up to name a place just saved)
++            if (narrow) Box(Modifier.align(Alignment.BottomCenter).zIndex(8f).imePadding().padding(16.dp).fillMaxWidth().then(hereRep)) {
+                 HereCardView(engine, h, maxH = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp.dp * 0.45f, docked = true)
+-            } else Box(Modifier.align(side(Alignment.TopStart)).zIndex(8f).padding(16.dp).width(420.dp).fillMaxHeight().then(hereRep)) {
++            } else Box(Modifier.align(side(Alignment.TopStart)).zIndex(8f).imePadding().padding(16.dp).width(420.dp).fillMaxHeight().then(hereRep)) {
+                 HereCardView(engine, h, docked = true, tall = true)
+             }
+         }
+-- 
+2.56.1
+

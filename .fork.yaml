@@ -59,3 +59,9 @@ patches:
     why: The user couldn't tell which of several entries of the same company, some at an old address, the trip went to, because only the name was shown.
   - file: 0026-ring-when-it-s-time-to-leave-also-with-t.patch
     why: The user wants to be told when to leave to arrive on time, as Waze does, and overlooks ordinary notifications; upstream only reminded with the app open, and its request to TomTom always failed.
+  - file: 0027-end-at-the-house-at-the-end-of-a-long-dr.patch
+    why: Routes to a house at the end of a long drive ended on the public road, 88 m from the user's destination, while Google Maps goes to the house.
+  - file: 0028-keep-the-place-card-above-the-keyboard.patch
+    why: Naming a favourite, the card with the name field stayed behind the keyboard, so the user couldn't see what they typed.
+  - file: 0029-tell-bus-stops-and-bare-streets-from-the.patch
+    why: A search for an estate gave the bus stop of the same name, 1.7 km away, and an address could give only a point on its street, without a word about either.
