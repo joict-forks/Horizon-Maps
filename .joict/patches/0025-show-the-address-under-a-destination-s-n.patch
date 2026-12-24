@@ -1,4 +1,4 @@
-From c5b1619ff9baa772f4b33d055f94428831458370 Mon Sep 17 00:00:00 2001
+From 14d0068cb0d389e03c735f2a04a0efa4c63b0fa5 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Thu, 24 Dec 2026 10:59:43 +0100
 Subject: [PATCH] feat: show the address under a destination's name
@@ -13,11 +13,12 @@ Claude-Session: https://claude.ai/code/session_01NfuJdm4fXj9GqqQsXN2CyE
  .../com/headunit/launcher/PlaceAddress.kt     | 19 ++++++++++++
  .../com/headunit/launcher/ui/CarOverlay.kt    |  6 +++-
  .../com/headunit/launcher/ui/CarStops.kt      |  9 ++++--
+ .../com/headunit/launcher/ui/ImmersiveNav.kt  | 12 ++++++++
  .../com/headunit/launcher/ui/NavPage.kt       |  1 +
  .../com/headunit/launcher/ui/RouteUi.kt       |  6 +++-
  .../kotlin/com/headunit/launcher/ui/Shared.kt | 10 +++++++
  .../com/headunit/launcher/PlaceAddressTest.kt | 29 +++++++++++++++++++
- 9 files changed, 99 insertions(+), 5 deletions(-)
+ 10 files changed, 111 insertions(+), 5 deletions(-)
  create mode 100644 app/src/main/kotlin/com/headunit/launcher/PlaceAddress.kt
  create mode 100644 app/src/test/kotlin/com/headunit/launcher/PlaceAddressTest.kt
 
@@ -167,6 +168,29 @@ index ce721e50..965d96a4 100644
                          if (e != null && draft == null) Text(e.arrive + " · " + Geo.fmtDur(e.secs) + " · " + Geo.fmtDist(e.dist, engine.imperial), color = Good, fontSize = 14.sp, maxLines = 1,
                              overflow = TextOverflow.Ellipsis)
                      }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 86338e92..50d4e3e7 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -2256,6 +2256,18 @@ private fun TripSheet(engine: NavEngine, media: Boolean, screenH: Dp, level: com
+             exit = fadeOut(tween(140)) + androidx.compose.animation.shrinkVertically(tween(200))) {
+             Column(Modifier.fillMaxWidth().heightIn(max = screenH * 0.45f).verticalScroll(rememberScrollState()).padding(start = 20.dp, end = 20.dp, bottom = 16.dp),
+                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
++                // where you're going, with its address
++                engine.dest?.let { d ->
++                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
++                        Box(Modifier.size(38.dp).clip(CircleShape).background(Color(0xFFEA4335)), contentAlignment = Alignment.Center) {
++                            Icon(Icons.Rounded.Flag, null, tint = Color.White, modifier = Modifier.size(20.dp))
++                        }
++                        Column(Modifier.weight(1f).padding(start = 12.dp)) {
++                            Text(d.name, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
++                            AddressLine(engine, d, 13.sp)
++                        }
++                    }
++                }
+                 // the trip's actions, as tiles
+                 val evPct = engine.evArrivalPct()
+                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
 diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
 index f6987d05..3440e07c 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
