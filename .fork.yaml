@@ -59,3 +59,19 @@ patches:
     why: The user couldn't tell which of several entries of the same company, some at an old address, the trip went to, because only the name was shown.
   - file: 0026-ring-when-it-s-time-to-leave-also-with-t.patch
     why: The user wants to be told when to leave to arrive on time, as Waze does, and overlooks ordinary notifications; upstream only reminded with the app open, and its request to TomTom always failed.
+  - file: 0027-end-at-the-house-at-the-end-of-a-long-dr.patch
+    why: Routes to a house at the end of a long drive ended on the public road, 88 m from the user's destination, while Google Maps goes to the house.
+  - file: 0028-keep-the-place-card-above-the-keyboard.patch
+    why: Naming a favourite, the card with the name field stayed behind the keyboard, so the user couldn't see what they typed.
+  - file: 0029-tell-bus-stops-and-bare-streets-from-the.patch
+    why: A search for an estate gave the bus stop of the same name, 1.7 km away, and an address could give only a point on its street, without a word about either.
+  - file: 0030-find-every-place-of-the-kind-you-type.patch
+    why: Typing "carwash" found 8 places where Google Maps shows many more, because upstream only kept names starting with the word; TomTom had the rest.
+  - file: 0031-keep-one-card-over-the-map-with-all-loca.patch
+    why: Tapping the map with "See all locations" open put a second card over the list, which covered half of it.
+  - file: 0032-put-a-new-stop-where-you-come-past-it.patch
+    why: A new stop always went last, so a stop just ahead on a trip that already had one further on sent the user there and back again.
+  - file: 0033-go-where-a-link-asks-not-on-with-the-tri.patch
+    why: A destination given by voice within 4 minutes of an earlier trip was ignored, and the app carried on with the old trip instead.
+  - file: 0034-take-the-nearest-by-riding-time-not-in-a.patch
+    why: Asked by voice for the nearest car wash, the app went to one 0.7 km away in a straight line but 14 minutes round over the canal, with one 3 minutes away.

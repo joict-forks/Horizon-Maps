@@ -1,0 +1,135 @@
+From 764c44f6df7dc82713aa3c9cc47bfe06aeabde9e Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 20:01:31 +0100
+Subject: [PATCH] fix: go where a link asks, not on with the trip from before
+
+Opened by a link less than 4 minutes after a trip, the app carried on with that trip: it started while the new place was still being looked up or planned. Neither screen carries on with an old trip now once a link has asked for another one, or to stop.
+---
+ .../com/headunit/launcher/ExternalLinks.kt       |  6 ++++++
+ .../kotlin/com/headunit/launcher/MainActivity.kt |  1 +
+ .../kotlin/com/headunit/launcher/NavEngine.kt    |  7 ++++---
+ .../kotlin/com/headunit/launcher/RouteSync.kt    | 16 ++++++++++++++++
+ .../kotlin/com/headunit/launcher/car/CarNav.kt   |  1 +
+ .../com/headunit/launcher/ExternalLinksTest.kt   |  7 +++++++
+ 6 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index c39def1f..61a5f00c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -110,6 +110,12 @@ object ExternalLinks {
+         return u
+     }
+ 
++    /** Whether the link [raw] says where to go now, or to stop: not one that adds a stop to the trip under way or changes how it's driven. */
++    fun replacesTrip(raw: String): Boolean {
++        val intent = if (raw.trim().startsWith("geo:", true)) param(raw.trim(), "intent") else null
++        return !intent.equals("add_a_stop", true) && !intent.equals("change_trip", true)
++    }
++
+     /** Works out where to go (blocking: may follow a short link over the network). */
+     fun parse(raw: String): SharedTarget? {
+         val text = raw.trim()
+diff --git a/app/src/main/kotlin/com/headunit/launcher/MainActivity.kt b/app/src/main/kotlin/com/headunit/launcher/MainActivity.kt
+index 4869cc19..3ccf6d5c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/MainActivity.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/MainActivity.kt
+@@ -315,6 +315,7 @@ class MainActivity : ComponentActivity() {
+         // the Close button on the notification (desko1973, #439): as Close Horizon Nav in the app's menu
+         if (i?.action == NavService.ACTION_CLOSE) { closeApp(); return }
+         val text = ExternalLinks.textOf(i) ?: return
++        RouteSync.linkArrived(text)
+         // a destination from a voice assistant (Gemini, Google Assistant): its route choice waits for a tap
+         val fromAssistant = i?.action == "android.intent.action.NAVIGATE" || i?.dataString?.startsWith("google.navigation:") == true
+         lifecycleScope.launch {
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index f9d8e22c..5dc0c2ed 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -897,14 +897,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 scope.launch {
+                     var n = 0
+                     while (fix == null && n < 40) { delay(500); n++ }
+-                    if (route != null) return@launch
++                    // (or a link has asked for another trip meanwhile: that one counts)
++                    if (route != null || RouteSync.justAsked()) return@launch
+                     // (started again right by the destination, the head unit switched off and on there: you'd arrived)
+                     if (stops.isEmpty() && fix?.let { Geo.dist(it.pos, d.pos) < 400.0 } == true) { dropTripSettings(); prefs.put(PreferenceKeys.RESUME, "{}"); return@launch }
+                     via = stops
+                     toast(L.t("Carrying on to {0}", d.name), 3500)
+                     startRoute(d, 0, keepVia = true, startNow = true)
+                 }
+-            } else if (o.has("la") && (age < 15 * 60_000L || (o.optBoolean("pause") && age < 3 * 3600_000L))) {
++            } else if (o.has("la") && !RouteSync.justAsked() && (age < 15 * 60_000L || (o.optBoolean("pause") && age < 3 * 3600_000L))) {
+                 // stopped navigating 4 to 15 minutes ago, or a trip paused by a stop on the way (up to 3 hours ago, pc4096): offer to
+                 // carry on ("Resume trip" on the phone; on Android Auto a card that carries on by itself after a few seconds).
+                 // Not when you're already at the destination
+@@ -5558,7 +5559,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         // (a route still being looked up or planned would otherwise start by itself after a stop, or over a newer destination)
+         val planning = routeJob?.isActive == true
+         if (planning) { routeJob?.cancel(); routeJob = null; busy = false }
+-        if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute(); return true }
++        if (t.stop) { if (route != null || dest != null || planning || waitingFor != null) endRoute() else forgetResume(); return true }
+         fun go(p: Place, stops: List<Place> = emptyList(), missed: List<String> = emptyList()) { if (driving()) endRoute(); resumeTrip = null
+             RouteSync.trip = TripSettings.change(null, p.pos, t.settings); startRoute(p, startNow = true, stops = stops)
+             val notes = listOfNotNull(if (missed.isEmpty()) null else L.t("Left out, not found: {0}", missed.joinToString(", ")), refused)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+index cf63e098..ce8e7e3a 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RouteSync.kt
+@@ -28,6 +28,22 @@ object RouteSync {
+             if (es.isNotEmpty()) android.os.Handler(android.os.Looper.getMainLooper()).post { for (e in es) try { e.tripSettingsChanged(changed) } catch (x: Exception) { } }
+         }
+ 
++    /** When a link last asked for another trip, or to stop (elapsed ms, 0 = never). */
++    @Volatile private var askedAt = 0L
++
++    /**
++     * The link [raw] has just come in. If it asks for another trip, neither screen carries on with the one from before the app was
++     * closed: that would start while the place is still being looked up, or waiting for a first position, and take its place.
++     */
++    fun linkArrived(raw: String) {
++        if (!ExternalLinks.replacesTrip(raw)) return
++        askedAt = android.os.SystemClock.elapsedRealtime()
++        for (e in synchronized(engines) { engines.toList() }) e.resume = null
++    }
++
++    /** A link asked for another trip less than a minute ago. */
++    fun justAsked(): Boolean = askedAt > 0L && android.os.SystemClock.elapsedRealtime() - askedAt < 60_000L
++
+     /** The settings for the trip to [to], if it's that trip. */
+     fun tripFor(to: LL): TripSettings? = trip?.takeIf { it.isFor(to) }
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+index e0dae240..4d56cf67 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/car/CarNav.kt
+@@ -188,6 +188,7 @@ class CarNavSession : Session() {
+      */
+     private fun takeNav(i: Intent?) {
+         if (i == null || i.action != CarContext.ACTION_NAVIGATE) return
++        i.dataString?.let { com.headunit.launcher.RouteSync.linkArrived(it) }
+         val e = holder.engine
+         if (e == null) { pendingNav = i; return }
+         val raw = i.dataString ?: return
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 346deee0..65e66d93 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -34,6 +34,13 @@ class ExternalLinksTest {
+         assertEquals("Big Ben", t.name)
+     }
+ 
++    @Test fun whichLinksReplaceTheTrip() {
++        for (l in listOf("geo:0,0?q=Googleplex&intent=start_navigation", "geo:0,0?intent=stop_navigation", "geo:52.1,5.1?q=x", "google.navigation:q=Utrecht", "https://maps.app.goo.gl/abc"))
++            assertTrue(l, ExternalLinks.replacesTrip(l))
++        assertFalse(ExternalLinks.replacesTrip("geo:0,0?q=Shell&intent=add_a_stop&n=1"))
++        assertFalse(ExternalLinks.replacesTrip("geo:0,0?intent=change_trip&avoid=motorways"))
++    }
++
+     @Test fun startsWithoutATap() {
+         val t = ExternalLinks.parse("geo:0,0?q=51.5007,-0.1246(Big+Ben)&intent=start_navigation")!!
+         assertTrue(t.startNow)
+-- 
+2.56.1
+

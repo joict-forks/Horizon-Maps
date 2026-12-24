@@ -1,0 +1,286 @@
+From e8dc293491a1281dd8c5df050b92d6c3d990cae7 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 19:11:56 +0100
+Subject: [PATCH] feat: find every place of the kind you type
+
+"carwash" listed only places whose name starts with that word, 8 of the
+60 around Utrecht. A word that TomTom knows as a kind of place, in the
+app's language or in English, now finds all of that kind near you, by
+name and nearest first, also for "See all locations" and adding a stop.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdjZ6kW12BHfkXqZXNi
+---
+ .../main/kotlin/com/headunit/launcher/Geo.kt  | 35 ++++++++++++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 40 +++++++++++++++----
+ .../com/headunit/launcher/PlaceKinds.kt       | 32 ++++++++++++++-
+ .../com/headunit/launcher/ui/ChainPanel.kt    |  4 +-
+ .../com/headunit/launcher/PlaceKindsTest.kt   | 13 ++++++
+ 5 files changed, 113 insertions(+), 11 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index be1a723b..5687384e 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -331,6 +331,41 @@ object TomTomRest {
+         return out
+     }
+ 
++    // (the category of each word asked about, 0 for none)
++    private val categories = java.util.concurrent.ConcurrentHashMap<String, Int>()
++
++    /**
++     * TomTom's category for [q] when it's a kind of place ("carwash", "kapper", "pharmacy") rather than a name, or null. TomTom
++     * knows the words for them in the app's language and in English.
++     */
++    fun categoryOf(key: String, q: String): Int? {
++        val word = q.trim().lowercase()
++        PlaceKinds.category(word)?.let { return it }
++        if (word.length < 3 || word.any { it.isDigit() || it == ',' }) return null
++        val lang = searchLang()
++        categories["$lang $word"]?.let { return it.takeIf { c -> c > 0 } }
++        val enc = URLEncoder.encode(word, "UTF-8").replace("+", "%20")
++        val arr = JSONObject(get("https://api.tomtom.com/search/2/autocomplete/$enc.json?key=${URLEncoder.encode(key, "UTF-8")}&language=${if (lang == "NGT") "en-GB" else lang}&limit=5&resultSet=category", 5000, 6000)).optJSONArray("results") ?: JSONArray()
++        var found = 0
++        for (i in 0 until arr.length()) {
++            val segs = arr.optJSONObject(i)?.optJSONArray("segments") ?: continue
++            val s = segs.optJSONObject(0) ?: continue
++            if (segs.length() != 1 || s.optString("type") != "category") continue
++            if (PlaceKinds.means(word, s.optString("value")) || PlaceKinds.means(word, s.optString("matchedAlternativeName"))) { found = s.optString("id").toIntOrNull() ?: 0; break }
++        }
++        if (categories.size > 300) categories.clear()
++        categories["$lang $word"] = found
++        return found.takeIf { it > 0 }
++    }
++
++    /** The places of [category] within [radius] metres of [near], nearest first (up to 100). */
++    fun ofCategory(key: String, category: Int, near: LL, radius: Int): List<Place> {
++        val out = ArrayList<Place>()
++        val url = "https://api.tomtom.com/search/2/nearbySearch/.json?key=${URLEncoder.encode(key, "UTF-8")}&lat=${near.lat}&lon=${near.lon}&radius=$radius&limit=100&categorySet=$category&language=${searchLang()}"
++        parsePlaces(JSONObject(get(url, 8000, 12000)).optJSONArray("results") ?: JSONArray(), "", out)
++        return out.map { it.copy(kind = PlaceKind.ASKED) }
++    }
++
+     /** Every branch of a shop or chain named [q] within [radius] metres of [near] (up to 50), for "See all locations". */
+     fun chain(key: String, q: String, near: LL, radius: Int): List<Place> {
+         val k = URLEncoder.encode(key, "UTF-8")
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 4500c406..7c7dde83 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -693,7 +693,12 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+      * then comes first: the point of a street can be hundreds of metres from it.
+      */
+     private fun netGeocode(country: String, q: String, near: LL?, typed: Boolean = false, gen: Long = -1L): List<Place> {
+-        val found = askGeocode(country, q, near, typed, gen)
++        // a kind of place ("carwash"): the ones near you, whatever they're called, asked for at the same time
++        val ofKind = java.util.concurrent.CompletableFuture.supplyAsync { if (near == null) emptyList() else placesOfKind(q, near) }
++        val byName = askGeocode(country, q, near, typed, gen)
++        val kinds = try { ofKind.get(5L, java.util.concurrent.TimeUnit.SECONDS) } catch (e: Exception) { emptyList() }
++        kindCount = q.trim().lowercase() to kinds.size.coerceAtMost(KIND_MOST)
++        val found = kinds + byName.filter { p -> kinds.none { it.name.equals(p.name, true) && Geo.dist(it.pos, p.pos) < 80 } }
+         if (osmOnly || gen >= 0 && gen != searchGen) return found
+         val num = PlaceKinds.missingNumber(q, found) ?: return found
+         // (typed: only the service that allows searching as you type)
+@@ -701,6 +706,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         return PlaceKinds.houses(q, num, found, more) + found
+     }
+ 
++    /** The places near [near] of the kind called [q], nearest first; none when [q] isn't a kind of place, or without TomTom. */
++    private fun placesOfKind(q: String, near: LL): List<Place> {
++        if (!hasKey || refusedKey == apiKey || System.currentTimeMillis() < ttDownUntil) return emptyList()
++        return try { TomTomRest.categoryOf(apiKey, q)?.let { TomTomRest.ofCategory(apiKey, it, near, CHAIN_RADIUS) } } catch (e: Exception) { null }.orEmpty()
++    }
++
++    /** The last search and how many places of that kind it found, for "See all locations". */
++    @Volatile private var kindCount = "" to 0
++    private val KIND_MOST = 50
++
+     private fun askGeocode(country: String, q: String, near: LL?, typed: Boolean, gen: Long): List<Place> {
+         // (gen -1: a search that isn't replaced by typing, a voice command or a route to a named place, so it's never stale)
+         val stale = { gen >= 0 && gen != searchGen }
+@@ -2901,7 +2916,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         net.forEachIndexed { i, p -> all += p to i }
+         // (a GPX track is always kept, even where a search result sits near its start)
+         extra.forEachIndexed { i, p -> if (p.web.startsWith("gpx:") || all.none { it.first.name.equals(p.name, true) && Geo.dist(it.first.pos, p.pos) < 300 || Geo.dist(it.first.pos, p.pos) < 40 || it.first.sameAddress(p) }) all += p to (1000 + i) }
+-        fun strong(p: Place) = p.name.lowercase().let { it == full || it.startsWith(full) }
++        fun strong(p: Place) = p.kind == PlaceKind.ASKED || p.name.lowercase().let { it == full || it.startsWith(full) }
+         fun d(p: Place) = if (near != null) Geo.dist(near, p.pos) else 0.0
+         val top = all.filter { strong(it.first) }.sortedBy { d(it.first) }
+         // the others in the search service's order, but a far-away one gives way to a few nearer ones: a city 700 km off used to
+@@ -3099,7 +3114,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** The list on show: [name] as searched, [domain] for its logo, [radius] metres looked within. */
+     data class ChainView(val name: String, val domain: String?, val spots: List<ChainSpot>, val radius: Int, val centre: LL,
+                     /** Picking a stop to add along the route (the list is about the detour, and the only button is Add as a stop). */
+-                    val forStop: Boolean = false)
++                    val forStop: Boolean = false,
++                    /** Places of one kind (car washes) rather than branches of one chain, so each is listed by its name. */
++                    val ofKind: Boolean = false)
+     var chain by mutableStateOf<ChainView?>(null)
+     var chainSel by mutableStateOf<ChainSpot?>(null)
+     /** "quick", "near" or "route" (On my route, only while driving somewhere). */
+@@ -3114,6 +3131,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+ 
+     /** The name a result has in common with what was searched: "Lidl" for "lidl", "Sainsbury's" for "sainsburys". */
+     private fun chainHit(p: Place, q: String): Boolean {
++        if (p.kind == PlaceKind.ASKED) return true
+         val n = Logos.norm(p.name); val k = Logos.norm(q)
+         if (k.length < 2) return false
+         return n == k || n.startsWith("$k ") || n.replace(" ", "").startsWith(k.replace(" ", ""))
+@@ -3122,6 +3140,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     /** How many of the current search results are branches of the same thing near you (2 or more shows "See all locations"). */
+     fun chainCount(q: String): Int {
+         val near = fix?.pos ?: map.center() ?: return 0
++        if (kindCount.first == q.trim().lowercase() && kindCount.second >= 2 && results.any { it.kind == PlaceKind.ASKED }) return kindCount.second
+         return results.count { chainHit(it, q) && Geo.dist(near, it.pos) <= CHAIN_RADIUS }
+     }
+ 
+@@ -3135,13 +3154,15 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         chainJob = scope.launch {
+             val found = withContext(Dispatchers.IO) {
+                 val all = ArrayList<Place>()
+-                if (hasKey && online()) try { all += TomTomRest.chain(apiKey, q, centre, CHAIN_RADIUS) } catch (e: Exception) { }
++                if (online()) all += placesOfKind(q, centre)
++                if (all.isEmpty() && hasKey && online()) try { all += TomTomRest.chain(apiKey, q, centre, CHAIN_RADIUS) } catch (e: Exception) { }
+                 if (all.size < 4 && mbToken.isNotBlank() && online()) try { all += MapboxRest.chain(mbToken, q, centre) } catch (e: Exception) { }
+                 // what the search already found counts too (and is all there is without a signal)
+                 all += results
+                 val out = ArrayList<Place>()
+                 for (p in all) if (chainHit(p, q) && Geo.dist(centre, p.pos) <= CHAIN_RADIUS && out.none { Geo.dist(it.pos, p.pos) < 80 }) out += p
+-                out.sortedBy { Geo.dist(centre, it.pos) }.take(25)
++                // (drive times are asked for at most 25 places; without them the list can be longer)
++                out.sortedBy { Geo.dist(centre, it.pos) }.take(if (mbToken.isNotBlank()) 25 else KIND_MOST)
+             }
+             if (found.isEmpty()) { chainBusy = false; toast(L.t("No other branches found nearby"), 3000); return@launch }
+             val from = here ?: centre
+@@ -3154,10 +3175,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 val t = times?.getOrNull(i)
+                 ChainSpot(p, Geo.dist(from, p.pos), t?.first ?: -1.0, t?.second ?: -1.0, if (r != null && !previewing) chainDetour(r, p.pos) else -1.0)
+             }
+-            val domain = found.asSequence().mapNotNull { Logos.domainFor(it) }.firstOrNull()
++            val ofKind = found.any { it.kind == PlaceKind.ASKED }
++            val domain = if (ofKind) null else found.asSequence().mapNotNull { Logos.domainFor(it) }.firstOrNull()
+             // logos (once each) off the main thread, then the map is drawn with them
+             withContext(Dispatchers.IO) { found.mapNotNull { Logos.domainFor(it) }.distinct().take(6).forEach { Logos.load(ctx, it) } }
+-            val view = ChainView(found.first().name.let { n -> if (Logos.norm(n) == Logos.norm(q) || n.length > q.length + 14) q.replaceFirstChar { it.uppercase() } else n }, domain, spots, CHAIN_RADIUS, centre)
++            val view = ChainView(found.first().name.let { n -> if (ofKind || Logos.norm(n) == Logos.norm(q) || n.length > q.length + 14) q.replaceFirstChar { it.uppercase() } else n }, domain, spots, CHAIN_RADIUS, centre, ofKind = ofKind)
+             chainSort = if (spots.any { it.secs >= 0 }) "quick" else "near"
+             chain = view
+             chainSel = chainSorted().firstOrNull()
+@@ -3194,6 +3216,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             fun chargerKey(p: Place) = String.format(Locale.US, "%.5f,%.5f", p.pos.lat, p.pos.lon)
+             val found: List<Pair<Place, Int>> = withContext(Dispatchers.IO) {
+                 val all = ArrayList<Pair<Place, Int>>()
++                // (a kind of place, "carwash": all of them, not just the ones with the word in their name)
++                val asked = if (category || !hasKey || !online()) null else try { TomTomRest.categoryOf(apiKey, q) } catch (e: Exception) { null }
+                 if (hasKey && online()) {
+                     // TomTom returns at most 20 places per request. Split long routes so its result cap
+                     // cannot hide chargers (or a selected provider) farther along the journey.
+@@ -3243,7 +3267,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 }
+                 val out = ArrayList<Pair<Place, Int>>()
+                 for ((p, t) in all) if (out.none { Geo.dist(it.first.pos, p.pos) < 80 }) out += p to t
+-                val own = if (category) emptyList() else out.filter { chainHit(it.first, q) }
++                val own = if (category || asked != null) emptyList() else out.filter { chainHit(it.first, q) }
+                 if (own.size >= 2) own else out
+             }
+             val from = fix?.pos ?: ahead.first()
+diff --git a/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
+index 44cc7f8b..d0ec38b9 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/PlaceKinds.kt
+@@ -1,7 +1,8 @@
+ package com.headunit.launcher
+ 
+ /** What a search result is, as far as it matters for telling results apart. */
+-enum class PlaceKind { PLACE, STOP, STREET }
++/** [ASKED]: of the kind searched for ("car wash", "hairdresser"), whatever its name is. */
++enum class PlaceKind { PLACE, STOP, STREET, ASKED }
+ 
+ /**
+  * Keeps bus stops and bare streets from passing for the place you meant: a stop is often named after the estate or village beside
+@@ -16,6 +17,35 @@ object PlaceKinds {
+     }
+     private val NOT_ROADS = setOf("services", "rest_area", "motorway_junction", "traffic_signals", "crossing", "speed_camera", "street_lamp")
+ 
++    /**
++     * Whether [typed] is the kind of place called [name] ("supermarkt" for "Supermarket", "carwash" for "Car Wash"), rather than
++     * the start of one: "super" is still being typed, and "car" could be anything.
++     */
++    fun means(typed: String, name: String): Boolean {
++        val t = plain(typed); val n = plain(name)
++        if (t.length < 3 || n.isEmpty()) return false
++        return t == n || t.length >= 5 && kotlin.math.abs(t.length - n.length) <= 2 && t.commonPrefixWith(n).length >= t.length - 2
++    }
++
++    private fun plain(s: String) = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).lowercase().filter { it.isLetterOrDigit() }
++
++    /**
++     * TomTom's category for an everyday word that its own search takes for a name, or null: "autowasstraat" only found the car
++     * washes with that word in their name, 22 km away, and not the ones around the corner.
++     */
++    fun category(typed: String): Int? = WORDS[plain(typed)]
++    private val WORDS = mapOf(
++        9155 to "autowasstraat wasstraat autowasbox wasbox autowasplaats", // car wash
++        7309 to "snellaadstation snellader snellaadpaal", // charging station
++        7369 to "parkeerplaats", // open car park
++        7310 to "autogarage", // car repairs
++        7315015 to "frietkraam friettent patatkraam", // fast food
++        9361027 to "barbier", // hairdresser
++        9361051 to "drogisterij", // chemist's
++        9361064 to "dierenwinkel", // pet shop
++        9932005 to "wc", // public toilet
++    ).flatMap { (id, words) -> words.split(' ').map { it to id } }.toMap()
++
+     /** The line under a result: a stop says that it's one. */
+     fun sub(kind: PlaceKind, sub: String): String = if (kind == PlaceKind.STOP) labelled(L.t("Bus or tram stop"), sub) else sub
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ChainPanel.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ChainPanel.kt
+index 9d76e476..ee87a9c8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ChainPanel.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ChainPanel.kt
+@@ -85,7 +85,7 @@ internal fun SeeAllRow(engine: NavEngine, q: String, count: Int, onOpen: () -> U
+     // crash, GitHub #223)
+     val first = engine.results.firstOrNull { Logos.norm(it.name).startsWith(Logos.norm(q)) } ?: engine.results.firstOrNull() ?: return
+     val here = engine.fix?.pos
+-    val nearest = if (here != null) engine.results.filter { Logos.norm(it.name).startsWith(Logos.norm(q)) }.minOfOrNull { Geo.dist(here, it.pos) } else null
++    val nearest = if (here != null) engine.results.filter { it.kind == com.headunit.launcher.PlaceKind.ASKED || Logos.norm(it.name).startsWith(Logos.norm(q)) }.minOfOrNull { Geo.dist(here, it.pos) } else null
+     Row(
+         Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 4.dp).clip(RoundedCornerShape(18.dp)).background(ChainBlue.copy(alpha = 0.13f))
+             .border(2.dp, ChainBlue, RoundedCornerShape(18.dp)).clickable { onOpen(); engine.openChain(q) }.padding(horizontal = 12.dp, vertical = 10.dp),
+@@ -165,7 +165,7 @@ internal fun ChainPanel(engine: NavEngine, modifier: Modifier) {
+         LazyColumn(Modifier.padding(top = 10.dp).fillMaxWidth().weight(1f, fill = false)) {
+             items(list, key = { "${it.place.pos.lat},${it.place.pos.lon}" }) { s ->
+                 val sel = engine.chainSel === s
+-                val (road, area) = roadOf(s.place)
++                val (road, area) = (if (view.ofKind) s.place.name to s.place.sub else roadOf(s.place))
+                 val time = if (s.secs >= 0) L.t("{0} min", mins(s.secs)) else null
+                 val dist = Geo.fmtDist(if (s.road >= 0) s.road else s.dist, engine.imperial)
+                 val extra = if ((view.forStop || engine.chainSort == "route") && s.detour >= 0) L.t("+{0} min", mins(s.detour)) else null
+diff --git a/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
+index 1ce2a4ec..1d53a0f5 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/PlaceKindsTest.kt
+@@ -26,6 +26,19 @@ class PlaceKindsTest {
+         assertEquals(listOf(estate, stop), PlaceKinds.stopsLast("Busken Huetstraat", listOf(stop, estate)))
+     }
+ 
++    @Test fun knowsAKindOfPlaceFromAWordStillBeingTyped() {
++        for ((typed, name) in listOf("carwash" to "Car Wash", "car wash" to "Car Wash", "supermarkt" to "Supermarket", "Kapper" to "Kapper", "bar" to "Bar", "cafe" to "Café"))
++            assertEquals(typed, true, PlaceKinds.means(typed, name))
++        for ((typed, name) in listOf("car" to "Car Dealer", "super" to "Superstore", "parkeren" to "Park", "station" to "Police Station", "ba" to "Ba"))
++            assertEquals(typed, false, PlaceKinds.means(typed, name))
++    }
++
++    @Test fun knowsEverydayWordsTomTomTakesForNames() {
++        for (q in listOf("autowasstraat", "Wasstraat", " auto wasstraat ")) assertEquals(q, 9155, PlaceKinds.category(q))
++        assertEquals(9361051, PlaceKinds.category("drogisterij"))
++        for (q in listOf("Wasstraat Ommen", "Jumbo", "")) assertNull(q, PlaceKinds.category(q))
++    }
++
+     @Test fun findsTheHouseNumber() {
+         assertEquals("97a", PlaceKinds.houseNumber("Sandbergweg 97a Ermelo"))
+         assertEquals("97a", PlaceKinds.houseNumber("Sandbergweg 97 A, 3852 PT Ermelo"))
+-- 
+2.56.1
+
