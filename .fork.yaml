@@ -53,3 +53,5 @@ patches:
     why: The user couldn't tell what the beeps meant, and wanted every warning spoken, a larger camera card when speeding, and a choice for each.
   - file: 0023-sort-trips-with-stops-and-single-places.patch
     why: The recent list always showed trips with stops above single places, so the place the user went to last was far down.
+  - file: 0024-give-the-recent-drives-to-home-assistant.patch
+    why: The user wants to say "start my most recent trip" for any drive, also one started in the app, and Home Assistant only knew the routes it had started itself.

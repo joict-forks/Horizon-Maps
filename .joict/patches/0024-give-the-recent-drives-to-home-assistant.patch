@@ -1,0 +1,299 @@
+From fcea483445da7efe6d78e536d0adce3ee494860a Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 10:03:09 +0100
+Subject: [PATCH] feat: give the recent drives to Home Assistant's voice
+ assistant
+
+Home Assistant only knew the routes it had started itself. The app now
+sends its recent drives to the Home Assistant app on the same phone at
+every start and change, each with the link that starts it again with its
+stops and the settings it had for that trip.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdnH1xWtnMjYFdExjxx
+---
+ app/src/main/AndroidManifest.xml              |  2 +
+ .../com/headunit/launcher/ExternalLinks.kt    |  8 +++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 25 ++++----
+ .../kotlin/com/headunit/launcher/Prefs.kt     |  4 +-
+ .../com/headunit/launcher/RecentOrder.kt      |  4 ++
+ .../com/headunit/launcher/RecentShare.kt      | 58 +++++++++++++++++++
+ .../kotlin/com/headunit/launcher/Store.kt     | 13 ++++-
+ .../headunit/launcher/ExternalLinksTest.kt    | 13 +++++
+ .../com/headunit/launcher/RecentOrderTest.kt  |  7 +++
+ 9 files changed, 117 insertions(+), 17 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/RecentShare.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index 6fbe0a30..a6741def 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -28,6 +28,8 @@
+     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+ 
+     <queries>
++        <!-- the recent drives go to its voice assistant (RecentShare) -->
++        <package android:name="io.homeassistant.companion.android" />
+         <!-- voice search and the contact picker for sharing your ETA -->
+         <intent>
+             <action android:name="android.speech.action.RECOGNIZE_SPEECH" />
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index d62fde7e..c39def1f 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -34,6 +34,14 @@ object ExternalLinks {
+         if (p != null) LinkStop(labelRe.find(s)?.groupValues?.get(1).orEmpty().ifBlank { "Stop" }, p, "") else LinkStop(s, null, s)
+     }
+ 
++    /** The link that starts the drive to [to] over [stops] by itself, with [settings] for that trip only ([TripSettings.save]). */
++    fun startLink(to: Place, stops: List<Place> = emptyList(), settings: String = ""): String {
++        fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8").replace("+", "%20")
++        fun at(p: Place) = "%.6f,%.6f".format(java.util.Locale.US, p.pos.lat, p.pos.lon) + "(" + p.name.replace(Regex("[()|]+"), " ").trim() + ")"
++        return "geo:0,0?q=" + enc(at(to)) + "&intent=start_navigation" +
++            (if (stops.isEmpty()) "" else "&stops=" + enc(stops.joinToString("|") { at(it) })) + (if (settings.isEmpty()) "" else "&set=" + enc(settings))
++    }
++
+     /** The one of the places [found] for [query] to take when nobody is there to choose: the town called that ("Doorn, Utrechtse
+      *  Heuvelrug" for "Doorn"), or else the first with exactly that name (not the nearer "Doornburglaan"), or else the first.
+      *  A town given after a comma counts first: "Dam Square, Amsterdam" is not the company "Dam Square Amsterdam" in Zeist. */
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index bf0293fd..d4220175 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -797,6 +797,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     init {
+         NetHealth.appCtx = ctx.applicationContext
+         BgLog.appCtx = ctx.applicationContext
++        // (again at every start: a change made without signal never reached Home Assistant)
++        RecentShare.send(ctx.applicationContext, prefs)
+         EuFuel.filesDir = ctx.filesDir
+         CarTrains.filesDir = ctx.filesDir   // (the car-train lines, for Avoid car trains)   // (Italy's fuel price list is kept on the device)
+         // the language for directions (Settings > Sound & voice > Language): before the voice starts, so it starts in it
+@@ -5261,7 +5263,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     }
+ 
+     // ---- recent multi-stop journeys: keep the destination and every stop so the same trip can be planned again ----
+-    class JourneyHistory(val id: Long, val dest: Place, val stops: List<Place>)
++    class JourneyHistory(val id: Long, val dest: Place, val stops: List<Place>, val settings: String = "")
+ 
+     fun journeyHistory(): List<JourneyHistory> = try {
+         val a = org.json.JSONArray(prefs.s("journey_history", "[]"))
+@@ -5270,7 +5272,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 val o = a.getJSONObject(i)
+                 val v = o.optJSONArray("v") ?: org.json.JSONArray()
+                 JourneyHistory(o.optLong("id"), placeOf(o.getJSONObject("d")),
+-                    (0 until v.length()).map { placeOf(v.getJSONObject(it)) })
++                    (0 until v.length()).map { placeOf(v.getJSONObject(it)) }, o.optString("x"))
+             } catch (e: Exception) { null }
+         }.sortedByDescending { it.id }.take(8)
+     } catch (e: Exception) { emptyList() }
+@@ -5284,12 +5286,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 h.stops.zip(stops).all { Geo.dist(it.first.pos, it.second.pos) < 30.0 }
+         }
+         val now = System.currentTimeMillis()
++        // Keep this separate from saved routes and single-place recents: it records a journey actually started.
++        writeJourneyHistory((listOf(JourneyHistory(now, d, stops, RouteSync.tripFor(d.pos)?.save().orEmpty())) + old).take(8))
++    }
++
++    private fun writeJourneyHistory(list: List<JourneyHistory>) {
+         val a = org.json.JSONArray()
+-        (listOf(JourneyHistory(now, d, stops)) + old).take(8).forEach { h ->
++        list.forEach { h ->
+             a.put(org.json.JSONObject().put("id", h.id).put("d", placeJson(h.dest))
+-                .put("v", org.json.JSONArray().apply { h.stops.forEach { put(placeJson(it)) } }))
++                .put("v", org.json.JSONArray().apply { h.stops.forEach { put(placeJson(it)) } }).also { if (h.settings.isNotEmpty()) it.put("x", h.settings) })
+         }
+-        // Keep this separate from saved routes and single-place recents: it records a journey actually started.
+         prefs.put("journey_history", a.toString())
+     }
+ 
+@@ -5298,14 +5304,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         startRoute(journey.dest, keepVia = true)
+     }
+ 
+-    fun removeJourneyHistory(journey: JourneyHistory) {
+-        val a = org.json.JSONArray()
+-        journeyHistory().filterNot { it.id == journey.id }.forEach { h ->
+-            a.put(org.json.JSONObject().put("id", h.id).put("d", placeJson(h.dest))
+-                .put("v", org.json.JSONArray().apply { h.stops.forEach { put(placeJson(it)) } }))
+-        }
+-        prefs.put("journey_history", a.toString())
+-    }
++    fun removeJourneyHistory(journey: JourneyHistory) = writeJourneyHistory(journeyHistory().filterNot { it.id == journey.id })
+ 
+     // ---- saved routes: a destination with its stops and the road picked, to plan again later (with that day's traffic) ----
+     class SavedRoute(val name: String, val dest: Place, val stops: List<Place>, val via: String)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+index 7519e63b..1a64f6a3 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
+@@ -607,7 +607,8 @@ internal object AppLook {
+ }
+ 
+ class Prefs(ctx: Context) {
+-    private val sp = ctx.applicationContext.getSharedPreferences("drive_launcher", Context.MODE_PRIVATE)
++    private val app = ctx.applicationContext
++    private val sp = app.getSharedPreferences("drive_launcher", Context.MODE_PRIVATE)
+     // values written often while driving (the "carry on with this trip" note, every 20 s) live in a small file of their own: saved
+     // in the main file, each write rewrote every setting, past trip and familiar road there too
+     private val spOften = ctx.applicationContext.getSharedPreferences("drive_launcher_often", Context.MODE_PRIVATE)
+@@ -695,6 +696,7 @@ class Prefs(ctx: Context) {
+             // (moved over from the main file the first time it's written)
+             if (sp.contains(k)) sp.edit().remove(k).apply()
+         } else sp.edit().putString(k, s).apply()
++        if (k in RecentShare.KEYS) RecentShare.send(app, this)
+     }
+ }
+ 
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt b/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
+index affc6dd3..ccbd90c7 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
+@@ -23,4 +23,8 @@ object RecentOrder {
+         // (a stable sort: a trip with stops goes before a place of the same time)
+         return (journeys.map { (p, t) -> Triple(p, t as Long?, t) } + timed).sortedByDescending { it.third }.map { it.first to it.second }
+     }
++
++    /** [places] without the destination a trip with stops leaves there as it is planned, so each drive is listed once. */
++    fun drives(journeys: List<Pair<Place, Long>>, places: List<Pair<Place, Long>>): List<Pair<Place, Long>> =
++        places.filterNot { (p, t) -> journeys.any { (d, at) -> t > 0 && at - t in 0L..5_000L && Geo.dist(d.pos, p.pos) < 60 } }
+ }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RecentShare.kt b/app/src/main/kotlin/com/headunit/launcher/RecentShare.kt
+new file mode 100644
+index 00000000..bfc14bb3
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/RecentShare.kt
+@@ -0,0 +1,58 @@
++package com.headunit.launcher
++
++import android.content.Context
++import android.content.Intent
++import android.os.Handler
++import android.os.Looper
++import org.json.JSONArray
++import org.json.JSONObject
++
++/**
++ * Gives the recent drives to the Home Assistant app on this phone, so its voice assistant can start them again, whether they were
++ * started there or here. Only that app gets them, and it passes them on only once [ACTION] is added to its Last Update Trigger
++ * sensor (its event android.intent_received). Extras: "app", this app's package, and "routes", a JSON list, the last used first:
++ * name, sub, at (ms, 0 when not known), stops (names) and uri, the link that starts the drive again ([ExternalLinks]).
++ */
++object RecentShare {
++    const val ACTION = "com.headunit.nav.RECENT_ROUTES"
++    private const val TO = "io.homeassistant.companion.android"
++    val KEYS = setOf(PreferenceKeys.PLACES_RECENT, "journey_history")
++
++    private val main = Handler(Looper.getMainLooper())
++    private var next: Runnable? = null
++
++    /** Sends the list in a moment: planning one trip changes it twice. */
++    @Synchronized fun send(ctx: Context, prefs: Prefs) {
++        next?.let { main.removeCallbacks(it) }
++        next = Runnable {
++            try {
++                ctx.sendBroadcast(Intent(ACTION).setPackage(TO).putExtra("app", ctx.packageName).putExtra("routes", routes(prefs).toString()))
++            } catch (e: Exception) { }
++        }.also { main.postDelayed(it, 1_000L) }
++    }
++
++    private class Journey(val dest: Place, val stops: List<Place>, val settings: String)
++
++    private fun routes(prefs: Prefs): JSONArray {
++        fun place(o: JSONObject) = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
++        val saved = JSONArray(prefs.s("journey_history", "[]").ifBlank { "[]" })
++        val journeys = (0 until saved.length()).associate { i ->
++            val o = saved.getJSONObject(i); val v = o.optJSONArray("v") ?: JSONArray()
++            o.optLong("id") to Journey(place(o.getJSONObject("d")), (0 until v.length()).map { place(v.getJSONObject(it)) }, o.optString("x"))
++        }
++        val store = PlaceStore(prefs)
++        val ends = journeys.map { (id, j) -> j.dest to id }
++        val places = store.recentsWithTime()
++        val drives = RecentOrder.drives(ends, places)
++        val settings = store.recentSettings()
++        val out = JSONArray()
++        for ((p, id) in RecentOrder.merge(ends, places)) {
++            val j = id?.let { journeys[it] }
++            val at = id ?: drives.firstOrNull { it.first === p }?.second ?: continue
++            val stops = j?.stops.orEmpty()
++            out.put(JSONObject().put("name", p.name).put("sub", p.sub).put("at", at).put("stops", JSONArray(stops.map { it.name }))
++                .put("uri", ExternalLinks.startLink(p, stops, j?.settings ?: settings[at].orEmpty())))
++        }
++        return out
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Store.kt b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+index 6b2b9dd0..8f5d3d69 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Store.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+@@ -188,9 +188,14 @@ class PlaceStore(private val prefs: Prefs) {
+         val a = JSONArray(prefs.s(PreferenceKeys.PLACES_RECENT, "").ifBlank { "[]" })
+         (0 until a.length()).mapNotNull { try { val o = a.getJSONObject(it); dec(o) to o.optLong("t") } catch (e: Exception) { null } }
+     } catch (e: Exception) { emptyList() }
+-    private fun writeRecents(list: List<Pair<Place, Long>>) {
++    /** The settings each recent place was last driven with for that trip only ([TripSettings.save]), by when that was. */
++    fun recentSettings(): Map<Long, String> = try {
++        val a = JSONArray(prefs.s(PreferenceKeys.PLACES_RECENT, "").ifBlank { "[]" })
++        (0 until a.length()).map { a.getJSONObject(it) }.filter { it.has("x") }.associate { it.optLong("t") to it.getString("x") }
++    } catch (e: Exception) { emptyMap() }
++    private fun writeRecents(list: List<Pair<Place, Long>>, settings: Map<Long, String> = recentSettings()) {
+         val a = JSONArray()
+-        list.forEach { (p, t) -> a.put(enc(p).also { o -> if (t > 0) o.put("t", t) }) }
++        list.forEach { (p, t) -> a.put(enc(p).also { o -> if (t > 0) { o.put("t", t); settings[t]?.let { o.put("x", it) } } }) }
+         prefs.put(PreferenceKeys.PLACES_RECENT, a.toString())
+     }
+     /** Takes one place off the recent list (it's still remembered for searching without signal). */
+@@ -201,7 +206,9 @@ class PlaceStore(private val prefs: Prefs) {
+     /** Forgets recent destinations and the places remembered for searching without signal. */
+     fun clearHistory() { prefs.put(PreferenceKeys.PLACES_RECENT, ""); prefs.put(PreferenceKeys.PLACES_SEEN, "") }
+     fun addRecent(p: Place) {
+-        writeRecents((listOf(p to System.currentTimeMillis()) + recentsWithTime().filterNot { same(it.first, p) }).take(RecentOrder.MAX))
++        val now = System.currentTimeMillis()
++        val trip = RouteSync.tripFor(p.pos)?.let { mapOf(now to it.save()) }.orEmpty()
++        writeRecents((listOf(p to now) + recentsWithTime().filterNot { same(it.first, p) }).take(RecentOrder.MAX), recentSettings() + trip)
+         // everywhere you have routed to is also kept for searching without signal
+         writeList("places_seen", (listOf(p) + readList("places_seen").filterNot { same(it, p) }).take(600))
+     }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 6c28cf59..346deee0 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -118,4 +118,17 @@ class ExternalLinksTest {
+         assertNull(t.pos)
+         assertFalse(ExternalLinks.parse("geo:0,0?q=Googleplex")!!.stop)
+     }
++
++    @Test fun aRecentDriveCanBeStartedAgainFromItsLink() {
++        val home = Place("Café \"De Zon\" (Zeist) & co", "", LL(52.0907, 5.1214))
++        val stops = listOf(Place("A|B", "", LL(51.5, -0.12)), Place("Dom", "", LL(52.09, 5.12)))
++        val t = ExternalLinks.parse(ExternalLinks.startLink(home, stops, "avoid_motorway:true,voicename:recorded:nederlands man"))!!
++        assertEquals(true, t.startNow)
++        assertEquals("Café \"De Zon\"  Zeist  & co".replace("  ", " "), t.name.replace("  ", " "))
++        assertEquals(52.0907, t.pos!!.lat, 1e-6)
++        assertEquals(listOf("A B", "Dom"), t.stops.map { it.name })
++        assertEquals(-0.12, t.stops[0].pos!!.lon, 1e-6)
++        assertEquals(mapOf("avoid_motorway" to "true", "voicename" to "recorded:nederlands man"), t.settings)
++        assertEquals(emptyList<LinkStop>(), ExternalLinks.parse(ExternalLinks.startLink(home))!!.stops)
++    }
+ }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt b/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
+index 6308ff34..6d373efe 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
+@@ -15,6 +15,13 @@ class RecentOrderTest {
+         assertEquals(listOf("A", "B+stops", "C", "D+stops"), names(listOf(b to 30L, d to 10L), listOf(a to 40L, c to 20L)))
+     }
+ 
++    @Test fun aTripWithStopsIsOneDrive() {
++        assertEquals(listOf("A", "C"), RecentOrder.drives(listOf(b to 30_006L), listOf(a to 40_000L, b to 30_000L, c to 20_000L)).map { it.first.name })
++        // B driven to again later, without the stops, is a drive of its own; so is a place whose time isn't known
++        assertEquals(listOf("B", "A"), RecentOrder.drives(listOf(b to 30_006L), listOf(b to 50_000L, a to 40_000L)).map { it.first.name })
++        assertEquals(listOf("B"), RecentOrder.drives(listOf(b to 3L), listOf(b to 0L)).map { it.first.name })
++    }
++
+     @Test fun aTripWithStopsGoesJustBeforeItsOwnDestination() {
+         assertEquals(listOf("A", "B+stops", "B", "C"), names(listOf(b to 31L), listOf(a to 40L, b to 30L, c to 20L)))
+     }
+-- 
+2.56.1
+
