@@ -1,4 +1,4 @@
-From 5d582a0163995db92228cdba27339cd71a6d1a99 Mon Sep 17 00:00:00 2001
+From 433a3edda79680dc0118ffeaf2a6d217dce1cfb9 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 21:45:12 +0100
 Subject: [PATCH] fix: draw lane arrows and lane strips without joints
@@ -89,10 +89,10 @@ index 9145f737..bd7dd972 100644
       * Where each line in [lines] (lane middles from the map) crosses the road at [p], going the way [heading] points: metres sideways
       * from [p] (+ to the right), left to right, one per lane. Lines must run in the travel direction (within 25 degrees)
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index e8f38c90..8c6a0a54 100644
+index 9697a471..046839e3 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -10223,15 +10223,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -10260,15 +10260,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              var o = from
              while (o < to) { samples += pointAt(r, o); sampleMids += mids(o); o += 10.0 }
              samples += pointAt(r, to); sampleMids += mids(to)
@@ -110,7 +110,7 @@ index e8f38c90..8c6a0a54 100644
                  val edge = ArrayList<LL>(); for ((j, sp) in samples.withIndex()) edge += shifted(sp.first, sp.second, rightE(sampleMids[j], i))
                  divs += MapBinding.LaneEdge(edge, i == n - 1)
              }
-@@ -10243,11 +10237,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -10280,11 +10274,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              var o = from
              while (o < to) { samples += pointAt(r, o); o += 10.0 }
              samples += pointAt(r, to)

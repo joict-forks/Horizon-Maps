@@ -1,4 +1,4 @@
-From d02cb2c1485954350b092ecbdf0961cc2152fc21 Mon Sep 17 00:00:00 2001
+From c469093e152c7ed79999eca5d4dfd24f2531b3d3 Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 22:30:50 +0100
 Subject: [PATCH] feat: say what each warning is, and a large camera card
@@ -44,7 +44,7 @@ index ea8cd25f..87bfd620 100644
          "You are in {0}" to listOf("Sei in {0}", "Está em {0}", "Jesteś w strefie {0}"),
          "Entering {0} in {1}" to listOf("Ingresso in {0} tra {1}", "Entrada em {0} daqui a {1}", "Wjazd do {0} za {1}"),
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index c6265206..c2103302 100644
+index b42462dc..bf0293fd 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 @@ -32,6 +32,8 @@ import kotlin.math.min
@@ -75,7 +75,7 @@ index c6265206..c2103302 100644
      /** Cameras already given the second, close-up beep (just before you pass them, GitHub #268). */
      private val camNearBeeped = HashSet<LL>()
      private var drove = false
-@@ -1900,6 +1907,20 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -1901,6 +1908,20 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          guidanceBeep(tone == android.media.ToneGenerator.TONE_PROP_BEEP2)
      }
  
@@ -96,7 +96,7 @@ index c6265206..c2103302 100644
      /** The over-the-limit and top-speed alert, in the sound chosen in Settings › Alerts › Speed alert sound (ILDEMONICO, #335). */
      private fun speedChime() {
          if (soundMode == 2 || quiet() || carHiddenQuiet()) return
-@@ -4133,7 +4154,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4170,7 +4191,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (simMode == 0 && spd < b.mps + 1.5) continue
              sharpWarned += i
              val sp = if (imperial) "${(Math.round(b.mps * 2.23694 / 5.0) * 5).coerceAtLeast(10)} mph" else "${(Math.round(b.mps * 3.6 / 10.0) * 10).coerceAtLeast(20)} km/h"
@@ -105,7 +105,7 @@ index c6265206..c2103302 100644
              // stays up until you're through the bend (taken away below once you pass its end), not for a fixed 7 seconds: at lower
              // speeds it went out before the bend started (desko1973, #309). 40 s at most, in case you stop on the way
              raiseAlert(if (b.right) "bend" else "bend-l", L.t("Take it at {0}", sp), 40_000L)
-@@ -4690,9 +4711,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4727,9 +4748,11 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (lim == null || p.speed <= lim || lim != beepLim) { beepArmed = true; beepLim = lim }
              if (over && beepArmed && soundMode != 2 && prefs.b(PreferenceKeys.LIMIT_SOUNDS, true) && now - lastBeep > 9000) {
                  lastBeep = now; beepArmed = false
@@ -120,7 +120,7 @@ index c6265206..c2103302 100644
              }
              // a top speed of your own (Settings › Alerts › Top speed): a beep and "Slow down" once as you reach it, again after you've
              // dropped 5 below it, whatever the limit says
-@@ -4752,7 +4775,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4789,7 +4812,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          try { checkAlpr(p) } catch (e: Exception) { }
          try { checkLorry() } catch (e: Exception) { }
          noteCameraBan()
@@ -129,7 +129,7 @@ index c6265206..c2103302 100644
          val cp = camPos
          if (now - camAt > 120000 && (cp == null || Geo.dist(cp, p.pos) > 2500)) {
              camAt = now; camPos = p.pos
-@@ -4800,27 +4823,44 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -4837,27 +4860,44 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              }
          }
          cameraDist = if (best != null) bestD.toInt() else null
@@ -179,7 +179,7 @@ index c6265206..c2103302 100644
      }
  
      private fun trackParking(p: Fix) {
-@@ -6925,14 +6965,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -6962,14 +7002,13 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
          if (sharedAlerted.size > 500) sharedAlerted.clear()
          val kind = SharedReportLogic.kindOf(r.type)
          val text = L.t(if (r.sure) "{0} reported ahead" else "{0} reported ahead, not confirmed", L.t(reportName(kind)))
@@ -195,7 +195,7 @@ index c6265206..c2103302 100644
      }
  
      /** Electric car with "Show petrol stations too" off: the Fuel button gives way to Charging (and Toilets fills the gap). */
-@@ -7094,9 +7133,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -7131,9 +7170,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (d < 40 || d > 600) continue
              val diff = abs(((Geo.bearing(p.pos, r.pos) - p.heading + 540.0) % 360.0) - 180.0)
              if (diff < 50 && policeAlerted.add(r.t)) {
@@ -206,7 +206,7 @@ index c6265206..c2103302 100644
              }
          }
      }
-@@ -9265,9 +9303,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -9302,9 +9340,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                      avgInId = cur.def.id; avgInRoute = r
                      avgIn = cur; avgEnterAt = now; avgEnterProg = progress; avgOverWarned = false
                      if (avgAlerted.add(cur.def.id)) {
@@ -217,7 +217,7 @@ index c6265206..c2103302 100644
                      }
                  }
                  avgLastProg = progress
-@@ -9281,8 +9318,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -9318,8 +9355,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  val over = lim != null && secs > 15.0 && avg > lim + 0.45
                  if (over && !avgOverWarned) {
                      avgOverWarned = true
@@ -227,7 +227,7 @@ index c6265206..c2103302 100644
                  } else if (!over && lim != null && avg < lim - 0.5) avgOverWarned = false
                  // the speed you can do for the rest of the zone and still average under the limit: the time the whole zone may take
                  // at the limit, less the time used so far, spread over what's left
-@@ -9298,9 +9334,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -9335,9 +9371,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
                  avgInfo = next?.let { AvgInfo(0.0, it.def.limit ?: speedLimit, it.end - it.start, false, true, it.start - progress) }
                  // (warned as early as a plain camera would be: at least 500 m, or about 18 seconds ahead at speed)
                  if (next != null && next.start - progress < max(500.0, sp * 18.0) && avgAlerted.add(next.def.id)) {
@@ -238,7 +238,7 @@ index c6265206..c2103302 100644
                  }
              }
          } else if (avgInfo != null) avgInfo = null
-@@ -9335,7 +9370,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -9372,7 +9407,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (ahead < 0.0 || ahead > max(80.0, sp * 6.0)) continue
              val key = "stop${Math.round(h.poi.pos.lat * 1e5)},${Math.round(h.poi.pos.lon * 1e5)}"
              if (!hzAlerted.add(key)) continue
@@ -247,7 +247,7 @@ index c6265206..c2103302 100644
              raiseAlert("stop", L.t("Stop sign ahead"), 4000)
          }
  
-@@ -9389,7 +9424,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -9426,7 +9461,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              if (h.poi.kind == "bump") {
                  if (prefs.b(PreferenceKeys.BUMPS, true) && sp > 6.7 && ahead < max(100.0, sp * 6.0) && now - lastBumpAt > 25_000L && hzAlerted.add(key)) {
                      lastBumpAt = now
@@ -257,7 +257,7 @@ index c6265206..c2103302 100644
                  }
              // (only a school close to the road: one found within 90 m, measured to the middle of its grounds, was warned about too, with
 diff --git a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
-index a30b53bb..d9a14df8 100644
+index 954e0435..7519e63b 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/Prefs.kt
 @@ -114,6 +114,15 @@ internal object PreferenceKeys {
