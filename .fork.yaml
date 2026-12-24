@@ -71,3 +71,5 @@ patches:
     why: Tapping the map with "See all locations" open put a second card over the list, which covered half of it.
   - file: 0032-put-a-new-stop-where-you-come-past-it.patch
     why: A new stop always went last, so a stop just ahead on a trip that already had one further on sent the user there and back again.
+  - file: 0033-go-where-a-link-asks-not-on-with-the-tri.patch
+    why: A destination given by voice within 4 minutes of an earlier trip was ignored, and the app carried on with the old trip instead.
