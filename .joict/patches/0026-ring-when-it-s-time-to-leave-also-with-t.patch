@@ -1,0 +1,638 @@
+From 266daba59aa5721243742dd0fceafed5a87477d7 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 10:52:51 +0100
+Subject: [PATCH] feat: ring when it's time to leave, also with the app closed
+
+"Arrive by" only reminded you while the app was open, and TomTom refused
+its request, so the time to leave was a guess. The time is now asked for
+properly, for your vehicle and with the trip's stops, looked at again more
+often as it gets closer, and rings as an alarm with a button that starts
+the trip.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ app/src/main/AndroidManifest.xml              |  15 ++
+ .../main/kotlin/com/headunit/launcher/Geo.kt  |  21 +-
+ .../main/kotlin/com/headunit/launcher/I18n.kt |  12 +
+ .../kotlin/com/headunit/launcher/LeavePlan.kt |  55 +++++
+ .../com/headunit/launcher/LeaveReminder.kt    | 224 ++++++++++++++++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt |  67 +++---
+ .../com/headunit/launcher/ui/RouteUi.kt       |  19 +-
+ .../com/headunit/launcher/LeavePlanTest.kt    |  39 +++
+ 8 files changed, 407 insertions(+), 45 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/LeavePlan.kt
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/LeaveReminder.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/LeavePlanTest.kt
+
+diff --git a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+index a6741def..943035e7 100644
+--- a/app/src/main/AndroidManifest.xml
++++ b/app/src/main/AndroidManifest.xml
+@@ -11,6 +11,13 @@
+     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+     <uses-permission android:name="android.permission.WAKE_LOCK" />
+     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
++    <!-- the alarm when it's time to leave for a trip planned with "arrive by", with the app closed and after a restart -->
++    <uses-permission android:name="android.permission.USE_EXACT_ALARM" />
++    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32" />
++    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
++    <uses-permission android:name="android.permission.VIBRATE" />
++    <!-- ...worked out from where you are then (only asked for in the "arrive by" window) -->
++    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+     <!-- installing a downloaded update of the app (Android asks you to allow it the first time) -->
+     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+     <!-- Android Auto: the navigation layout, and drawing the map on the car screen -->
+@@ -125,6 +132,14 @@
+             </intent-filter>
+         </activity>
+ 
++        <receiver
++            android:name=".LeaveReceiver"
++            android:exported="false">
++            <intent-filter>
++                <action android:name="android.intent.action.BOOT_COMPLETED" />
++                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
++            </intent-filter>
++        </receiver>
+         <service
+             android:name=".PackDownloadService"
+             android:exported="false"
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index f6adbb31..985edc54 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -662,20 +662,29 @@ object TomTomRest {
+         }
+     }
+ 
+-    /** When to leave to arrive at [arriveAtMs] (TomTom's predicted traffic for that time), or null if it can't say. */
+-    fun departureFor(key: String, from: LL, to: LL, via: List<LL>, arriveAtMs: Long): Long? {
+-        val k = URLEncoder.encode(key, "UTF-8")
++    /** What [departureFor] and [secondsNow] ask for besides the places: the vehicle, what to avoid and the kind of route. */
++    fun tripQuery(): String = avoid.joinToString("") { "&avoid=$it" } + (if (routeType != "fastest") "&routeType=$routeType" else "") + Vehicle.tomtom()
++
++    private fun summary(key: String, from: LL, to: LL, via: List<LL>, query: String): JSONObject? {
+         val loc = (listOf(from) + via + listOf(to)).joinToString(":") { "${it.lat},${it.lon}" }
++        val body = get("$CLASSIC/$loc/json?key=${URLEncoder.encode(key, "UTF-8")}&traffic=true&routeRepresentation=summaryOnly$query", 6000, 9000)
++        return JSONObject(body).optJSONArray("routes")?.optJSONObject(0)?.optJSONObject("summary")
++    }
++
++    /** When to leave to arrive at [arriveAtMs] (TomTom's predicted traffic for that time), or null if it can't say. */
++    fun departureFor(key: String, from: LL, to: LL, via: List<LL>, arriveAtMs: Long, query: String = tripQuery()): Long? {
+         val iso = URLEncoder.encode(java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).format(java.util.Date(arriveAtMs)), "UTF-8")
+-        val prefs = avoid.joinToString("") { "&avoid=$it" } + (if (routeType != "fastest") "&routeType=$routeType" else "")
+-        val body = get("$CLASSIC/$loc/json?key=$k&arriveAt=$iso&traffic=true&routeRepresentation=none$prefs", 10000, 20000)
+-        val sum = JSONObject(body).optJSONArray("routes")?.optJSONObject(0)?.optJSONObject("summary") ?: return null
++        val sum = summary(key, from, to, via, "&arriveAt=$iso$query") ?: return null
+         val dep = sum.optString("departureTime")
+         if (dep.isNotBlank()) try { return java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ssXXX", java.util.Locale.US).parse(dep)?.time } catch (e: Exception) { }
+         val secs = sum.optDouble("travelTimeInSeconds", -1.0)
+         return if (secs > 0) arriveAtMs - (secs * 1000).toLong() else null
+     }
+ 
++    /** How long the trip takes leaving now, with the traffic there is, in seconds; null if TomTom can't say. */
++    fun secondsNow(key: String, from: LL, to: LL, via: List<LL>, query: String): Double? =
++        summary(key, from, to, via, query)?.optDouble("travelTimeInSeconds", -1.0)?.takeIf { it > 0 }
++
+     /**
+      * Why the last traffic incident request was turned down (for the problem report), and how many in a row were. A third in a
+      * row pauses them for half an hour: on TomTom's dashboard a third of these requests failed, and each retry used up the key's
+diff --git a/app/src/main/kotlin/com/headunit/launcher/I18n.kt b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+index 87bfd620..5e56b323 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/I18n.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+@@ -1045,6 +1045,12 @@ object L {
+         "Ford ahead: the road may be flooded" to listOf("Doorwaadbare plaats verderop: de weg kan onder water staan", "Furt voraus: die Straße kann überflutet sein", "Gué à l'approche : la route peut être inondée", "Vado más adelante: la carretera puede estar inundada"),
+         "Speed bump ahead" to listOf("Verkeersdrempel verderop", "Bodenwelle voraus", "Ralentisseur à l'approche", "Badén más adelante"),
+         "Sharp bend ahead" to listOf("Scherpe bocht verderop", "Scharfe Kurve voraus", "Virage serré à l'approche", "Curva cerrada más adelante"),
++        "Horizon Nav works out when to leave with the traffic expected then, keeps checking it, and rings as an alarm when it's time to go, also when the app is closed." to listOf("Horizon Nav berekent wanneer u moet vertrekken met het verwachte verkeer, blijft dat controleren en gaat af als een wekker wanneer het tijd is, ook als de app gesloten is.", "Horizon Nav berechnet mit dem erwarteten Verkehr, wann Sie losfahren müssen, prüft ihn weiter und klingelt wie ein Wecker, wenn es Zeit ist, auch bei geschlossener App.", "Horizon Nav calcule l'heure de départ selon le trafic prévu, continue de le vérifier et sonne comme un réveil quand il est temps de partir, même si l'application est fermée.", "Horizon Nav calcula cuándo salir con el tráfico previsto, lo sigue comprobando y suena como una alarma cuando es hora, también con la aplicación cerrada."),
++        "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Met de app gesloten rekent hij vanaf waar u nu bent. Sta locatie altijd toe om te rekenen vanaf waar u dan bent.", "Bei geschlossener App zählt Ihr jetziger Standort. Erlauben Sie den Standort immer, damit der dann aktuelle zählt.", "Application fermée, le calcul part d'où vous êtes maintenant. Autorisez toujours la position pour partir d'où vous serez alors.", "Con la aplicación cerrada, cuenta desde donde está ahora. Permita siempre la ubicación para contar desde donde esté entonces."),
++        "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Meldingen staan uit voor deze app, dus hij kan u niet waarschuwen. Zet ze aan in de instellingen van de telefoon.", "Benachrichtigungen sind für diese App aus, daher kann sie nicht erinnern. Schalten Sie sie in den Telefoneinstellungen ein.", "Les notifications sont désactivées pour cette application : elle ne peut pas vous prévenir. Activez-les dans les réglages du téléphone.", "Las notificaciones están desactivadas para esta aplicación y no puede avisarle. Actívelas en los ajustes del teléfono."),
++        "Time to leave: alarm" to listOf("Tijd om te vertrekken: wekker", "Zeit loszufahren: Alarm", "Heure de partir : alarme", "Hora de salir: alarma"),
++        "Nearly time to leave" to listOf("Bijna tijd om te vertrekken", "Bald Zeit loszufahren", "Bientôt l'heure de partir", "Casi hora de salir"),
++        "Time to leave: after the alarm" to listOf("Tijd om te vertrekken: na de wekker", "Zeit loszufahren: nach dem Alarm", "Heure de partir : après l'alarme", "Hora de salir: después de la alarma"),
+         "Large camera card" to listOf("Grote flitserkaart", "Große Blitzerkarte", "Grande carte radar", "Tarjeta de radar grande"),
+         "When speeding" to listOf("Bij te hard rijden", "Bei zu hohem Tempo", "En excès de vitesse", "Al ir demasiado rápido"),
+         "School ahead: {0}" to listOf("School verderop: {0}", "Schule voraus: {0}", "École à l'approche : {0}", "Colegio más adelante: {0}"),
+@@ -2833,6 +2839,12 @@ object L {
+         "Ford ahead: the road may be flooded" to listOf("Guado più avanti: la strada potrebbe essere allagata", "Vau à frente: a estrada pode estar inundada", "Bród przed tobą: droga może być zalana"),
+         "Speed bump ahead" to listOf("Dosso più avanti", "Lomba à frente", "Próg zwalniający przed tobą"),
+         "Sharp bend ahead" to listOf("Curva stretta più avanti", "Curva apertada à frente", "Ostry zakręt przed tobą"),
++        "Horizon Nav works out when to leave with the traffic expected then, keeps checking it, and rings as an alarm when it's time to go, also when the app is closed." to listOf("Horizon Nav calcola quando partire con il traffico previsto, continua a controllarlo e suona come una sveglia quando è ora, anche con l'app chiusa.", "O Horizon Nav calcula quando partir com o trânsito previsto, continua a verificá-lo e toca como um alarme quando é hora, mesmo com a app fechada.", "Horizon Nav oblicza, kiedy wyjechać przy spodziewanym ruchu, dalej go sprawdza i dzwoni jak budzik, gdy nadejdzie czas, także przy zamkniętej aplikacji."),
++        "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Con l'app chiusa conta da dove sei ora. Consenti sempre la posizione per contare da dove sarai allora.", "Com a app fechada, conta a partir de onde está agora. Permita sempre a localização para contar de onde estiver então.", "Przy zamkniętej aplikacji liczy od miejsca, w którym jesteś teraz. Zezwól na lokalizację zawsze, aby liczyć od miejsca, w którym wtedy będziesz."),
++        "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Le notifiche sono disattivate per questa app, quindi non può avvisarti. Attivale nelle impostazioni del telefono.", "As notificações estão desligadas para esta app, por isso não pode avisar. Ligue-as nas definições do telefone.", "Powiadomienia tej aplikacji są wyłączone, więc nie może przypomnieć. Włącz je w ustawieniach telefonu."),
++        "Time to leave: alarm" to listOf("Ora di partire: sveglia", "Hora de partir: alarme", "Czas jechać: alarm"),
++        "Nearly time to leave" to listOf("Quasi ora di partire", "Quase hora de partir", "Zaraz czas jechać"),
++        "Time to leave: after the alarm" to listOf("Ora di partire: dopo la sveglia", "Hora de partir: depois do alarme", "Czas jechać: po alarmie"),
+         "School ahead: {0}" to listOf("Scuola più avanti: {0}", "Escola à frente: {0}", "Szkoła przed tobą: {0}"),
+         "You are in {0}" to listOf("Sei in {0}", "Está em {0}", "Jesteś w strefie {0}"),
+         "Entering {0} in {1}" to listOf("Ingresso in {0} tra {1}", "Entrada em {0} daqui a {1}", "Wjazd do {0} za {1}"),
+diff --git a/app/src/main/kotlin/com/headunit/launcher/LeavePlan.kt b/app/src/main/kotlin/com/headunit/launcher/LeavePlan.kt
+new file mode 100644
+index 00000000..b9a0b202
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/LeavePlan.kt
+@@ -0,0 +1,55 @@
++package com.headunit.launcher
++
++import org.json.JSONArray
++import org.json.JSONObject
++
++/**
++ * A trip planned with "arrive by": where, when to be there and when to leave. It holds all that working the time out again takes,
++ * so that can happen with the app closed ([LeaveReminder]): [from], where it was planned, for when the phone won't say where it is;
++ * [stops], and [through], every point the route goes through; [query], what TomTom was asked for (the vehicle and what to avoid);
++ * [settings], those of this trip only ([TripSettings.save]). [warned]: told that it's nearly time; [rung]: told to leave.
++ */
++data class LeavePlan(val dest: Place, val arriveBy: Long, val leaveBy: Long, val from: LL? = null, val stops: List<Place> = emptyList(),
++    val through: List<LL> = emptyList(), val query: String = "", val settings: String = "", val warned: Boolean = false, val rung: Boolean = false) {
++
++    fun save(): String {
++        fun place(p: Place) = JSONObject().put("n", p.name).put("s", p.sub).put("la", p.pos.lat).put("lo", p.pos.lon)
++        return place(dest).put("a", arriveBy).put("l", leaveBy).put("v", JSONArray(stops.map { place(it) }))
++            .put("t", JSONArray(through.flatMap { listOf(it.lat, it.lon) })).put("q", query).put("x", settings).put("w", warned).put("r", rung)
++            .also { o -> from?.let { o.put("fla", it.lat).put("flo", it.lon) } }.toString()
++    }
++
++    companion object {
++        private const val MIN = 60_000L
++        /** How long before leaving you're told that it's nearly time. */
++        const val WARN_MS = 10 * MIN
++        /** From this long before leaving, the traffic there is now counts too, not only what is usual at that time. */
++        const val LIVE_MS = 60 * MIN
++
++        /** A plan as [save] wrote it (or an earlier version, without the stops and the rest); null when there is none or it's over. */
++        fun load(text: String, now: Long): LeavePlan? = try {
++            fun place(o: JSONObject) = Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo")))
++            val o = JSONObject(text)
++            if (!o.has("la") || o.optLong("a") <= now) null else {
++                val v = o.optJSONArray("v") ?: JSONArray(); val t = o.optJSONArray("t") ?: JSONArray()
++                LeavePlan(place(o), o.getLong("a"), o.getLong("l"), if (o.has("fla")) LL(o.getDouble("fla"), o.getDouble("flo")) else null,
++                    (0 until v.length()).map { place(v.getJSONObject(it)) }, (0 until t.length() / 2).map { LL(t.getDouble(it * 2), t.getDouble(it * 2 + 1)) },
++                    o.optString("q"), o.optString("x"), o.optBoolean("w"), o.optBoolean("r"))
++            }
++        } catch (e: Exception) { null }
++
++        /** When to look at the traffic again: from three hours before leaving, more often as it gets closer, and always just when
++         *  you're told that it's nearly time. Null when it's too late for it to matter. */
++        fun nextCheck(leaveBy: Long, now: Long): Long? {
++            val left = leaveBy - now
++            if (left > 180 * MIN) return leaveBy - 180 * MIN
++            val next = now + (if (left > 90 * MIN) 30 else if (left > 30 * MIN) 15 else 5) * MIN
++            val at = if (left > WARN_MS) minOf(next, leaveBy - WARN_MS) else next
++            return at.takeIf { it <= leaveBy - MIN }
++        }
++
++        /** When to leave: [usual] by the traffic expected then, or earlier when the trip takes [liveSecs] right now. Null when neither is known. */
++        fun leaveAt(arriveBy: Long, usual: Long?, liveSecs: Double?): Long? =
++            listOfNotNull(usual, liveSecs?.takeIf { it > 0 }?.let { arriveBy - (it * 1000).toLong() }).minOrNull()
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/LeaveReminder.kt b/app/src/main/kotlin/com/headunit/launcher/LeaveReminder.kt
+new file mode 100644
+index 00000000..3bc220fa
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/LeaveReminder.kt
+@@ -0,0 +1,224 @@
++package com.headunit.launcher
++
++import android.Manifest
++import android.app.AlarmManager
++import android.app.Notification
++import android.app.NotificationChannel
++import android.app.NotificationManager
++import android.app.PendingIntent
++import android.content.BroadcastReceiver
++import android.content.Context
++import android.content.Intent
++import android.content.pm.PackageManager
++import android.location.Location
++import android.location.LocationManager
++import android.media.AudioAttributes
++import android.media.RingtoneManager
++import android.net.Uri
++import android.os.Build
++import android.os.PowerManager
++import androidx.compose.runtime.getValue
++import androidx.compose.runtime.mutableStateOf
++import androidx.compose.runtime.setValue
++import java.util.concurrent.CountDownLatch
++import java.util.concurrent.TimeUnit
++
++/**
++ * Tells you when to leave for a trip planned with "arrive by", also with the app closed: it rings as an alarm when it's time, and
++ * keeps looking at the traffic until then ([LeavePlan.nextCheck]). The ring is set at Android's alarm clock beforehand and only
++ * moved by a look at the traffic, so it comes without a connection too. There is one plan, the same for the phone and the car screen.
++ */
++object LeaveReminder {
++    private const val CHECK = "com.headunit.launcher.LEAVE_CHECK"
++    private const val RING = "com.headunit.launcher.LEAVE_RING"
++    private const val HUSH = "com.headunit.launcher.LEAVE_HUSH"
++    private const val DISMISS = "com.headunit.launcher.LEAVE_DISMISS"
++    private const val ID = 9
++    private const val ALARM = "leave_alarm"
++    private const val SOON = "leave_soon"
++    private const val QUIET = "leave_quiet"
++    /** How long it rings; the notification stays after that, without sound. */
++    private const val RING_MS = 2 * 60_000L
++
++    /** The trip planned now (a Compose state: the card on the map follows it). */
++    var plan by mutableStateOf<LeavePlan?>(null)
++        private set
++    private var loaded = false
++
++    /** Reads the saved plan the first time, and sets its alarms (they are lost when the phone restarts or the app is updated). */
++    @Synchronized fun init(ctx: Context, prefs: Prefs, again: Boolean = false) {
++        if (loaded && !again) return
++        loaded = true
++        plan = LeavePlan.load(prefs.s(PreferenceKeys.PLANNED, "{}"), System.currentTimeMillis())
++        plan?.let { schedule(ctx, it) }
++    }
++
++    @Synchronized fun set(ctx: Context, prefs: Prefs, p: LeavePlan) {
++        loaded = true
++        notifications(ctx).cancel(ID)
++        store(prefs, p)
++        schedule(ctx, p)
++    }
++
++    @Synchronized fun cancel(ctx: Context, prefs: Prefs) {
++        loaded = true
++        store(prefs, null)
++        for (a in listOf(CHECK, RING, HUSH)) alarms(ctx).cancel(broadcast(ctx, a))
++        notifications(ctx).cancel(ID)
++    }
++
++    /** Whether Android shows the app's notifications: without them the reminder can't ring. */
++    fun canRing(ctx: Context): Boolean = notifications(ctx).areNotificationsEnabled()
++
++    /** Whether the app may know where you are while it's closed; otherwise the time is for leaving from where you planned the trip. */
++    fun knowsWhere(ctx: Context): Boolean = ctx.checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED &&
++        (Build.VERSION.SDK_INT < 29 || ctx.checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) == PackageManager.PERMISSION_GRANTED)
++
++    private fun store(prefs: Prefs, p: LeavePlan?) { plan = p; prefs.put(PreferenceKeys.PLANNED, p?.save() ?: "{}") }
++
++    private fun alarms(ctx: Context) = ctx.getSystemService(Context.ALARM_SERVICE) as AlarmManager
++    private fun notifications(ctx: Context) = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
++
++    private fun broadcast(ctx: Context, action: String): PendingIntent = PendingIntent.getBroadcast(ctx, 0,
++        Intent(ctx, LeaveReceiver::class.java).setAction(action), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++
++    private fun openApp(ctx: Context): PendingIntent = PendingIntent.getActivity(ctx, 0,
++        Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
++        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++
++    private fun at(ctx: Context, action: String, ms: Long) {
++        val pi = broadcast(ctx, action)
++        // (the alarm clock's own alarms are the only ones Android never puts off)
++        try {
++            if (action == RING) alarms(ctx).setAlarmClock(AlarmManager.AlarmClockInfo(ms, openApp(ctx)), pi)
++            else alarms(ctx).setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ms, pi)
++        } catch (e: SecurityException) { alarms(ctx).setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, ms, pi) }
++    }
++
++    private fun schedule(ctx: Context, p: LeavePlan) {
++        if (p.rung) return
++        val now = System.currentTimeMillis()
++        at(ctx, RING, maxOf(p.leaveBy, now))
++        val check = LeavePlan.nextCheck(p.leaveBy, now)
++        if (check != null) at(ctx, CHECK, check) else alarms(ctx).cancel(broadcast(ctx, CHECK))
++    }
++
++    /** One of the alarms went off, or a button on the notification was tapped. Called off the main thread. */
++    internal fun handle(ctx: Context, action: String?) {
++        val prefs = Prefs(ctx)
++        // (the app may not have been running: what its screen sets up)
++        try { L.set(prefs.s(PreferenceKeys.APP_LANG, "auto")); Clock.init(ctx, prefs) } catch (e: Exception) { }
++        Net.offline = prefs.b(PreferenceKeys.OFFLINE_MODE, false)
++        when (action) {
++            CHECK -> { init(ctx, prefs); plan?.let { check(ctx, prefs, it) } }
++            RING -> { init(ctx, prefs); ring(ctx, prefs) }
++            HUSH -> { init(ctx, prefs); hush(ctx) }
++            DISMISS -> cancel(ctx, prefs)
++            Intent.ACTION_BOOT_COMPLETED, Intent.ACTION_MY_PACKAGE_REPLACED -> init(ctx, prefs, again = true)
++        }
++    }
++
++    /** No answer about the traffic: the time stays as it was. (The message never holds the key.) */
++    private fun failed(e: Exception): Nothing? { android.util.Log.w("LeaveReminder", "no traffic: ${e.message}"); return null }
++
++    /** Works out again when to leave, from where you are now, and tells you when it's nearly time. */
++    private fun check(ctx: Context, prefs: Prefs, p: LeavePlan) {
++        if (p.rung) return
++        val from = here(ctx) ?: p.from
++        // already there: nothing to leave for
++        if (from != null && from != p.from && Geo.dist(from, p.dest.pos) < 300.0) { synchronized(this) { if (plan == p) cancel(ctx, prefs) }; return }
++        val key = if (Plus.offered) "" else prefs.s(PreferenceKeys.API_KEY, "").ifBlank { BuildConfig.TOMTOM_API_KEY }.trim()
++        val leave = if (from == null || key.isEmpty() || key.startsWith("YOUR_")) null else {
++            val usual = try { TomTomRest.departureFor(key, from, p.dest.pos, p.through, p.arriveBy, p.query) } catch (e: Exception) { failed(e) }
++            val soon = (usual ?: p.leaveBy) - System.currentTimeMillis() < LeavePlan.LIVE_MS
++            val live = if (soon) try { TomTomRest.secondsNow(key, from, p.dest.pos, p.through, p.query) } catch (e: Exception) { failed(e) } else null
++            LeavePlan.leaveAt(p.arriveBy, usual, live)
++        }
++        synchronized(this) {
++            // (cancelled, planned anew or rung in the meantime)
++            if (plan != p) return
++            val now = System.currentTimeMillis()
++            val next = p.copy(leaveBy = leave ?: p.leaveBy)
++            val warn = !p.warned && next.leaveBy - now in 1..LeavePlan.WARN_MS + 60_000L
++            store(prefs, next.copy(warned = p.warned || warn))
++            schedule(ctx, plan ?: return)
++            if (warn) notify(ctx, next, SOON, L.t("Leave by {0} for {1}", Clock.hm(next.leaveBy), next.dest.name))
++        }
++    }
++
++    @Synchronized private fun ring(ctx: Context, prefs: Prefs) {
++        val p = plan ?: return
++        if (p.rung) return
++        // (a look at the traffic has just moved it)
++        if (p.leaveBy > System.currentTimeMillis() + 5_000L) { schedule(ctx, p); return }
++        store(prefs, p.copy(warned = true, rung = true))
++        alarms(ctx).cancel(broadcast(ctx, CHECK))
++        // (no alarm through the directions while you're on the way somewhere)
++        val loud = !RouteSync.anyGuiding()
++        notify(ctx, p, if (loud) ALARM else QUIET, L.t("Time to leave for {0}", p.dest.name))
++        if (loud) at(ctx, HUSH, System.currentTimeMillis() + RING_MS)
++    }
++
++    /** It has rung long enough: the same notification without the sound. */
++    @Synchronized private fun hush(ctx: Context) {
++        val p = plan ?: return
++        notifications(ctx).cancel(ID)
++        if (p.rung) notify(ctx, p, QUIET, L.t("Time to leave for {0}", p.dest.name))
++    }
++
++    private fun notify(ctx: Context, p: LeavePlan, channel: String, title: String) {
++        val nm = notifications(ctx)
++        nm.createNotificationChannel(NotificationChannel(ALARM, L.t("Time to leave: alarm"), NotificationManager.IMPORTANCE_HIGH).apply {
++            setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM), AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_ALARM)
++                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build())
++            enableVibration(true); vibrationPattern = longArrayOf(0, 600, 400, 600, 400)
++        })
++        nm.createNotificationChannel(NotificationChannel(SOON, L.t("Nearly time to leave"), NotificationManager.IMPORTANCE_HIGH))
++        nm.createNotificationChannel(NotificationChannel(QUIET, L.t("Time to leave: after the alarm"), NotificationManager.IMPORTANCE_LOW))
++        val go = PendingIntent.getActivity(ctx, 9, Intent(Intent.ACTION_VIEW, Uri.parse(ExternalLinks.startLink(p.dest, p.stops, p.settings)), ctx, MainActivity::class.java)
++            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
++        fun button(text: String, pi: PendingIntent) = Notification.Action.Builder(null as android.graphics.drawable.Icon?, text, pi).build()
++        val n = Notification.Builder(ctx, channel).setSmallIcon(R.drawable.ic_stat_nav).setContentTitle(title)
++            .setContentText(L.t("Arrive by {0}", Clock.hm(p.arriveBy))).setContentIntent(openApp(ctx))
++            .addAction(button(L.t("Start navigation"), go)).addAction(button(L.t("Dismiss"), broadcast(ctx, DISMISS)))
++            .setCategory(if (channel == ALARM) Notification.CATEGORY_ALARM else Notification.CATEGORY_REMINDER)
++            .setVisibility(Notification.VISIBILITY_PUBLIC).setTimeoutAfter(maxOf(60_000L, p.arriveBy - System.currentTimeMillis()))
++        // (swiped away: it's been seen, so it doesn't come back after the ringing. The early one says nothing about the alarm)
++        if (channel != SOON) n.setDeleteIntent(broadcast(ctx, DISMISS))
++        nm.notify(ID, n.build().apply { if (channel == ALARM) flags = flags or Notification.FLAG_INSISTENT })
++    }
++
++    /** Where you are, waiting up to 5 seconds; null when the app may not know or the phone can't say. */
++    private fun here(ctx: Context): LL? {
++        if (!knowsWhere(ctx)) return null
++        val lm = ctx.getSystemService(Context.LOCATION_SERVICE) as LocationManager
++        val names = lm.getProviders(true)
++        return try {
++            var got: Location? = null
++            val provider = listOf("fused", LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER).firstOrNull { it in names }
++            if (Build.VERSION.SDK_INT >= 30 && provider != null) {
++                val done = CountDownLatch(1); val stop = android.os.CancellationSignal()
++                lm.getCurrentLocation(provider, stop, Runnable::run) { got = it; done.countDown() }
++                if (!done.await(5, TimeUnit.SECONDS)) stop.cancel()
++            }
++            // (an old position says little about where you are now)
++            val fresh = System.currentTimeMillis() - 30 * 60_000L
++            val l = got ?: names.mapNotNull { lm.getLastKnownLocation(it) }.filter { it.time > fresh }.maxByOrNull { it.time }
++            l?.takeIf { it.accuracy < 2_000f }?.let { LL(it.latitude, it.longitude) }
++        } catch (e: SecurityException) { null }
++    }
++}
++
++/** Receives [LeaveReminder]'s alarms and buttons, and sets the alarms again after a restart or an update. */
++class LeaveReceiver : BroadcastReceiver() {
++    override fun onReceive(context: Context, intent: Intent) {
++        val ctx = context.applicationContext
++        val wait = goAsync()
++        val awake = (ctx.getSystemService(Context.POWER_SERVICE) as PowerManager).newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "horizon:leave")
++        awake.acquire(50_000L)
++        Thread {
++            try { LeaveReminder.handle(ctx, intent.action) } catch (e: Exception) { android.util.Log.w("LeaveReminder", "failed", e) }
++            finally { try { if (awake.isHeld) awake.release() } catch (e: Exception) { }; wait.finish() }
++        }.start()
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index eb82c095..2c717866 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -316,8 +316,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     private val sessionAvoid = ArrayList<Pair<LL, LL>>()
+ 
+     /** A trip planned with "arrive by": where, when to be there, and when to leave (kept until it starts or is cancelled). */
+-    class PlannedTrip(val dest: Place, val arriveBy: Long, val leaveBy: Long)
+-    var planned by mutableStateOf<PlannedTrip?>(null)
++    val planned: LeavePlan? get() = LeaveReminder.plan
+     private var plannedJob: Job? = null
+     /** The route being planned right now ([startRoute]), so a hands-free link can call it off. */
+     private var routeJob: Job? = null
+@@ -994,11 +993,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             // is following you: the route overview, route choice, the flat stopped view and a chain list keep their own flat view.
+             if (following && !previewing && !stoppedOverview && chain == null) map.setTilt(if (tilt3d) 55.0 else 0.0)
+         }
+-        try {
+-            val o = org.json.JSONObject(prefs.s(PreferenceKeys.PLANNED, "{}"))
+-            if (o.has("la") && o.optLong("a") > System.currentTimeMillis())
+-                planned = PlannedTrip(Place(o.optString("n"), o.optString("s"), LL(o.getDouble("la"), o.getDouble("lo"))), o.getLong("a"), o.getLong("l"))
+-        } catch (e: Exception) { }
++        try { LeaveReminder.init(ctx, prefs) } catch (e: Exception) { }
+         if (planned != null) watchPlanned()
+         // clean air zones are downloaded once and refreshed monthly
+         scope.launch {
+@@ -4098,6 +4093,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         tripBase = route?.baseTime ?: 0.0
+         // the other screen (phone or car) follows onto the same trip
+         dest?.let { d -> try { RouteSync.started(this, d, via) } catch (e: Exception) { } }
++        // on the way to the planned trip's destination, however it was started: no more reminders for it
++        if (planned?.dest?.let { p -> dest?.let { d -> Geo.dist(p.pos, d.pos) < 300.0 } } == true) cancelPlanned()
+         said.clear(); lastIdx = 0; initialRouteSnapPending = true; zoomOffset = 0.0
+         navStartMs = System.currentTimeMillis(); navStartDist = tripDist
+         if (dest?.name?.let { fuelStop.containsMatchIn(it) } == true) sayExtra("fuel", "start") else sayExtra("start")
+@@ -8920,64 +8917,62 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+     }
+ 
+     // ---- arrive by ----
+-    /** Works out when to leave the chosen destination's route to arrive at [arriveMs], and reminds you when it is time. */
++    /** Works out when to leave the chosen destination's route to arrive at [arriveMs], and reminds you when it is time ([LeaveReminder]). */
+     fun planArriveBy(arriveMs: Long) {
+         val d = dest ?: return
+         val from = fix?.pos ?: map.center() ?: return
+         val r = route
+-        val viaPts = routeVia()
++        val stops = via; val through = routeVia(); val query = TomTomRest.tripQuery()
++        val settings = RouteSync.trip?.takeIf { it.isFor(d.pos) }?.save().orEmpty()
+         scope.launch {
+             val leave = withContext(Dispatchers.IO) {
+-                try { if (hasKey && online()) TomTomRest.departureFor(apiKey, from, d.pos, viaPts, arriveMs) else null } catch (e: Exception) { null }
++                if (!hasKey || !online()) null else {
++                    val usual = try { TomTomRest.departureFor(apiKey, from, d.pos, through, arriveMs, query) } catch (e: Exception) { null }
++                    // (the route on screen was planned with the traffic there is now)
++                    val soon = usual != null && usual - System.currentTimeMillis() < LeavePlan.LIVE_MS
++                    LeavePlan.leaveAt(arriveMs, usual, if (soon) r?.time else null)
++                }
+             } ?: (arriveMs - ((r?.time ?: 1800.0) * 1000).toLong() - 5 * 60_000L)
+-            val p = PlannedTrip(d, arriveMs, leave)
+-            planned = p
+-            savePlanned()
++            val now = System.currentTimeMillis()
++            // (told here already when it's nearly time, or past it)
++            LeaveReminder.set(ctx, prefs, LeavePlan(d, arriveMs, leave, from, stops, through, query, settings, warned = leave - now <= LeavePlan.WARN_MS, rung = leave <= now))
+             // back to the map, where the planned card shows the leave time
+             if (previewing) endRoute()
+             val f = Clock.format()
+-            toast(if (leave <= System.currentTimeMillis()) L.t("Leave now to arrive by {0}", f.format(Date(arriveMs))) else L.t("Leave by {0} to arrive by {1}. I'll remind you.", f.format(Date(leave)), f.format(Date(arriveMs))), 5000)
++            toast(if (leave <= now) L.t("Leave now to arrive by {0}", f.format(Date(arriveMs)))
++                else if (!LeaveReminder.canRing(ctx)) L.t("Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings.")
++                else L.t("Leave by {0} to arrive by {1}. I'll remind you.", f.format(Date(leave)), f.format(Date(arriveMs))), 5000)
+             watchPlanned()
+         }
+     }
+ 
+-    fun cancelPlanned() { planned = null; savePlanned(); plannedJob?.cancel() }
++    fun cancelPlanned() { LeaveReminder.cancel(ctx, prefs); plannedJob?.cancel() }
+ 
+-    /** Starts the planned trip now. */
+-    fun startPlanned() { val p = planned ?: return; cancelPlanned(); startRoute(p.dest) }
+-
+-    private fun savePlanned() {
+-        val p = planned
+-        prefs.put(PreferenceKeys.PLANNED, if (p == null) "{}" else org.json.JSONObject().put("n", p.dest.name).put("s", p.dest.sub).put("la", p.dest.pos.lat).put("lo", p.dest.pos.lon).put("a", p.arriveBy).put("l", p.leaveBy).toString())
++    /** Starts the planned trip now, with its stops and its own settings. */
++    fun startPlanned() {
++        val p = planned ?: return
++        cancelPlanned()
++        RouteSync.trip = TripSettings.load(p.dest.pos, p.settings)
++        startRoute(p.dest, stops = p.stops)
+     }
+ 
+-    /** Checks the planned trip twice a minute: refreshes the leave time with live traffic half an hour before, and gives the reminders. */
++    /** With the app open, also says when it's nearly time and when it's time to leave (the alarm itself is [LeaveReminder]'s). */
+     private fun watchPlanned() {
+         plannedJob?.cancel()
+         plannedJob = scope.launch {
+-            var warned10 = false; var warned0 = false; var refreshed = false
++            var warned10 = planned?.warned == true; var warned0 = planned?.rung == true
+             while (true) {
+-                val p = planned ?: break
+-                val now = System.currentTimeMillis()
+-                if (now > p.arriveBy) { cancelPlanned(); break }
+-                if (!refreshed && now > p.leaveBy - 35 * 60_000L && hasKey && online()) {
+-                    refreshed = true
+-                    val from = fix?.pos
+-                    if (from != null) {
+-                        val l = withContext(Dispatchers.IO) { try { TomTomRest.departureFor(apiKey, from, p.dest.pos, emptyList(), p.arriveBy) } catch (e: Exception) { null } }
+-                        if (l != null && planned === p) { planned = PlannedTrip(p.dest, p.arriveBy, l); savePlanned() }
+-                    }
+-                }
+                 val cur = planned ?: break
++                val now = System.currentTimeMillis()
++                if (now > cur.arriveBy) { cancelPlanned(); break }
+                 val busyDriving = route != null && !previewing
+-                if (!busyDriving && !warned10 && now >= cur.leaveBy - 10 * 60_000L && now < cur.leaveBy) {
++                if (!busyDriving && !warned10 && now >= cur.leaveBy - LeavePlan.WARN_MS && now < cur.leaveBy) {
+                     warned10 = true
+                     raiseAlert("plan", L.t("Leave in 10 minutes for {0}", cur.dest.name), 7000)
+                     speak(L.t("Leave in about 10 minutes for {0}", cur.dest.name), true)
+                 }
+                 if (!busyDriving && !warned0 && now >= cur.leaveBy) {
+                     warned0 = true
+-                    chime(android.media.ToneGenerator.TONE_PROP_PROMPT)
+                     raiseAlert("plan", L.t("Time to leave for {0}", cur.dest.name), 8000)
+                     speak(L.t("It's time to leave for {0}", cur.dest.name), true)
+                 }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+index 6b08063b..81c80693 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+@@ -600,13 +600,21 @@ fun ArriveByDialog(engine: NavEngine, onClose: () -> Unit) {
+         }
+     }
+     var ms by remember { mutableStateOf(cal.timeInMillis) }
+-    val f = com.headunit.launcher.Clock.format("EEE ")
++    val f = com.headunit.launcher.Clock.format()
++    val day = java.text.SimpleDateFormat("EEEE", java.util.Locale.getDefault())
++    val ctx = androidx.compose.ui.platform.LocalContext.current
++    var knowsWhere by remember { mutableStateOf(com.headunit.launcher.LeaveReminder.knowsWhere(ctx)) }
++    val askWhere = androidx.activity.compose.rememberLauncherForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { knowsWhere = it }
+     Dialog(onDismissRequest = onClose) {
+         Column(Modifier.widthIn(max = 460.dp).fillMaxWidth().clip(Look.PanelShape).background(c.panel).padding(22.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+             LookDialogTitle(L.t("Arrive by"), Icons.Rounded.Schedule, sub = engine.dest?.name)
+             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                 Pill("−15", false, { ms -= 15 * 60_000L })
+-                Text(f.format(java.util.Date(ms)), color = c.text, fontSize = 34.sp, fontWeight = FontWeight.Bold)
++                // (the day above the time: side by side they were too wide for a phone, and pushed +15 out of the window)
++                Column(Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally) {
++                    Text(day.format(java.util.Date(ms)), color = c.sub, fontSize = 14.sp, maxLines = 1)
++                    Text(f.format(java.util.Date(ms)), color = c.text, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
++                }
+                 Pill("+15", false, { ms += 15 * 60_000L })
+             }
+             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+@@ -616,7 +624,12 @@ fun ArriveByDialog(engine: NavEngine, onClose: () -> Unit) {
+                     ms = java.util.Calendar.getInstance().apply { add(java.util.Calendar.DAY_OF_YEAR, 1); set(java.util.Calendar.HOUR_OF_DAY, 9); set(java.util.Calendar.MINUTE, 0); set(java.util.Calendar.SECOND, 0) }.timeInMillis
+                 })
+             }
+-            Text(L.t("Horizon Nav works out when to leave with the traffic expected then, checks again half an hour before, and reminds you 10 minutes before and when it's time to go (while the app is open)."), color = c.sub, fontSize = 13.sp)
++            Text(L.t("Horizon Nav works out when to leave with the traffic expected then, keeps checking it, and rings as an alarm when it's time to go, also when the app is closed."), color = c.sub, fontSize = 13.sp)
++            // (Android shows its own page for this one, so it's only asked for here, where it says what for)
++            if (!knowsWhere) Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
++                Text(L.t("With the app closed, it counts from where you are now. To count from where you are then, allow location all the time."), color = c.sub, fontSize = 13.sp, modifier = Modifier.weight(1f))
++                Pill(L.t("Allow"), false, { askWhere.launch(android.Manifest.permission.ACCESS_BACKGROUND_LOCATION) })
++            }
+             LookDialogButtons(L.t("Plan it"), { if (ms > System.currentTimeMillis()) { engine.planArriveBy(ms); onClose() } },
+                 others = listOf(L.t("Cancel") to onClose))
+         }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/LeavePlanTest.kt b/app/src/test/kotlin/com/headunit/launcher/LeavePlanTest.kt
+new file mode 100644
+index 00000000..069bd74a
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/LeavePlanTest.kt
+@@ -0,0 +1,39 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class LeavePlanTest {
++    private val min = 60_000L
++    private val now = 1_800_000_000_000L
++
++    @Test fun looksAtTheTrafficMoreOftenAsItGetsCloser() {
++        val leave = now + 600 * min
++        val left = generateSequence(LeavePlan.nextCheck(leave, now)) { LeavePlan.nextCheck(leave, it) }.map { ((leave - it) / min).toInt() }.toList()
++        assertEquals(listOf(180, 150, 120, 90, 75, 60, 45, 30, 25, 20, 15, 10, 5), left)
++    }
++
++    @Test fun alwaysLooksWhenItIsNearlyTime() {
++        assertEquals(now + 2 * min, LeavePlan.nextCheck(now + 12 * min, now))
++        assertNull(LeavePlan.nextCheck(now + 3 * min, now))
++        assertNull(LeavePlan.nextCheck(now - min, now))
++    }
++
++    @Test fun aJamNowMeansLeavingEarlierButNeverLater() {
++        val arrive = now + 60 * min; val usual = now + 30 * min
++        assertEquals(now + 15 * min, LeavePlan.leaveAt(arrive, usual, 45 * 60.0))
++        assertEquals(usual, LeavePlan.leaveAt(arrive, usual, 20 * 60.0))
++        assertEquals(usual, LeavePlan.leaveAt(arrive, usual, null))
++        assertEquals(now + 15 * min, LeavePlan.leaveAt(arrive, null, 45 * 60.0))
++        assertNull(LeavePlan.leaveAt(arrive, null, null))
++    }
++
++    @Test fun asksForTheVehicleAndWhatToAvoid() {
++        try {
++            Vehicle.motorcycle = true; TomTomRest.avoid = listOf("ferries")
++            assertTrue(TomTomRest.tripQuery().let { "&avoid=ferries" in it && "&travelMode=motorcycle" in it })
++        } finally { Vehicle.motorcycle = false; TomTomRest.avoid = emptyList() }
++    }
++}
+-- 
+2.56.1
+

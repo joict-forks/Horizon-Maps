@@ -55,3 +55,7 @@ patches:
     why: The recent list always showed trips with stops above single places, so the place the user went to last was far down.
   - file: 0024-give-the-recent-drives-to-home-assistant.patch
     why: The user wants to say "start my most recent trip" for any drive, also one started in the app, and Home Assistant only knew the routes it had started itself.
+  - file: 0025-show-the-address-under-a-destination-s-n.patch
+    why: The user couldn't tell which of several entries of the same company, some at an old address, the trip went to, because only the name was shown.
+  - file: 0026-ring-when-it-s-time-to-leave-also-with-t.patch
+    why: The user wants to be told when to leave to arrive on time, as Waze does, and overlooks ordinary notifications; upstream only reminded with the app open, and its request to TomTom always failed.
