@@ -1,0 +1,275 @@
+From c5b1619ff9baa772f4b33d055f94428831458370 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 10:59:43 +0100
+Subject: [PATCH] feat: show the address under a destination's name
+
+Two entries of the same company at different addresses looked the same once picked. A place shared by another app gets the address nearest to its position.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdm4fXj9GqqQsXN2CyE
+---
+ .../main/kotlin/com/headunit/launcher/Geo.kt  |  6 ++++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 18 ++++++++++++
+ .../com/headunit/launcher/PlaceAddress.kt     | 19 ++++++++++++
+ .../com/headunit/launcher/ui/CarOverlay.kt    |  6 +++-
+ .../com/headunit/launcher/ui/CarStops.kt      |  9 ++++--
+ .../com/headunit/launcher/ui/NavPage.kt       |  1 +
+ .../com/headunit/launcher/ui/RouteUi.kt       |  6 +++-
+ .../kotlin/com/headunit/launcher/ui/Shared.kt | 10 +++++++
+ .../com/headunit/launcher/PlaceAddressTest.kt | 29 +++++++++++++++++++
+ 9 files changed, 99 insertions(+), 5 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/PlaceAddress.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/PlaceAddressTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Geo.kt b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+index 65649bbb..f6adbb31 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Geo.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Geo.kt
+@@ -776,6 +776,12 @@ object TomTomRest {
+         return RoadLimit(if (m.groupValues[2] == "MPH") n * 0.44704 else n / 3.6, addr.optString("streetName").ifBlank { addr.optString("street") }, refs)
+     }
+ 
++    /** The address nearest to [p] ("Dorpsstraat 1, 3511 AB Utrecht"), or null when there's none within 100 m. */
++    fun addressAt(key: String, p: LL): String? {
++        val body = get("https://api.tomtom.com/search/2/reverseGeocode/${p.lat},${p.lon}.json?key=${URLEncoder.encode(key, "UTF-8")}&radius=100", 6000, 8000)
++        return JSONObject(body).optJSONArray("addresses")?.optJSONObject(0)?.optJSONObject("address")?.optString("freeformAddress")?.takeIf { it.isNotBlank() }
++    }
++
+     private fun snake(m: String) = m.replace(Regex("([a-z0-9])([A-Z])"), "$1_$2").uppercase()
+ 
+     private fun ll(o: JSONObject) = LL(
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index d4220175..eb82c095 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -3859,6 +3859,23 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+             .firstOrNull { it.onStreet && Geo.dist(it.pos, p.pos) < 150.0 && Overpass.streetOf(it.name).equals(street, true) }?.pos
+     } catch (e: Exception) { null }
+ 
++    private val addressFound = java.util.concurrent.ConcurrentHashMap<LL, String>()
++    /** Where a destination was before it was moved to its street: the address is looked up there. */
++    private val addressSpot = java.util.concurrent.ConcurrentHashMap<LL, LL>()
++    /** The address line of [p] when it's known without asking (see [PlaceAddress]). */
++    fun addressKnown(p: Place): String = PlaceAddress.line(p, addressFound[p.pos])
++    /** The address line of [p], looked up once when the place came without one. */
++    suspend fun addressLine(p: Place): String {
++        if (PlaceAddress.needsLookup(p) && !addressFound.containsKey(p.pos) && hasKey && online()) withContext(Dispatchers.IO) {
++            try {
++                val a = TomTomRest.addressAt(apiKey, addressSpot[p.pos] ?: p.pos)
++                if (addressFound.size > 200) addressFound.clear()
++                addressFound[p.pos] = a.orEmpty()
++            } catch (e: Exception) { }
++        }
++        return addressKnown(p)
++    }
++
+     private var addressJob: kotlinx.coroutines.Job? = null
+     /**
+      * Your saved places that are an address, each with the point of its own street in front of it, for [StandingStill]. A street is
+@@ -3996,6 +4013,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                 stopSim()
+                 if (TomTomRest.avoidDropped && !usedOffline) toast(L.t("Couldn't find a way round the areas you're avoiding, so the route goes through them"), 5000)
+                 // (with the street's point, so a reroute on the way ends there too)
++                if (target != to.pos) { if (addressSpot.size > 200) addressSpot.clear(); addressSpot[target] = addressSpot[to.pos] ?: to.pos }
+                 dest = if (target != to.pos) to.copy(pos = target) else to; routes = rs
+                 // Save the full set of stops as soon as route planning succeeds: drivers may preview it repeatedly before setting off.
+                 rememberMultiStopJourney()
+diff --git a/app/src/main/kotlin/com/headunit/launcher/PlaceAddress.kt b/app/src/main/kotlin/com/headunit/launcher/PlaceAddress.kt
+new file mode 100644
+index 00000000..f750030e
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/PlaceAddress.kt
+@@ -0,0 +1,19 @@
++package com.headunit.launcher
++
++/**
++ * The address line under a place's name, to tell two places of the same name apart. A place found by searching has its address in
++ * [Place.sub]; one handed over by another app only says where it came from, so its address is looked up from its position.
++ */
++object PlaceAddress {
++    private val NOT_AN_ADDRESS = setOf("Shared from another app", "From Google Assistant")
++
++    fun needsLookup(p: Place): Boolean = p.sub.isBlank() || NOT_AN_ADDRESS.any { p.sub == it || p.sub == L.t(it) }
++
++    /** What to show for [p]; [found] is the address looked up at its position. Empty when there's nothing the name doesn't say. */
++    fun line(p: Place, found: String?): String {
++        if (!needsLookup(p)) return p.sub
++        val a = found?.trim().orEmpty()
++        // (≈: the address nearest to the position, which can be the house next door)
++        return if (a.isEmpty() || a.equals(p.name.trim(), true)) "" else "≈ $a"
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+index 4751c718..300955b1 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarOverlay.kt
+@@ -1217,6 +1217,7 @@ private fun CarRoutePreview(engine: NavEngine, side: Boolean = false) {
+         Column(m) {
+             Text(L.t("Destination"), color = c.sub, fontSize = 13.sp)
+             Text(engine.dest?.name ?: "", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
++            AddressLine(engine, engine.dest, 13.sp)
+         }
+     }
+     val cards: @Composable androidx.compose.foundation.layout.RowScope.() -> Unit = {
+@@ -1294,7 +1295,10 @@ private fun CarRoutePreview(engine: NavEngine, side: Boolean = false) {
+     if (side) {
+         Column(Modifier.fillMaxWidth().floating(24.dp).padding(10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+             Row(verticalAlignment = Alignment.CenterVertically) {
+-                Text(engine.dest?.name ?: "", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 6.dp))
++                Column(Modifier.weight(1f).padding(start = 6.dp)) {
++                    Text(engine.dest?.name ?: "", color = c.text, fontSize = 16.sp, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                    AddressLine(engine, engine.dest, 13.sp)
++                }
+                 Box(Modifier.size(38.dp).clip(btnShape(LocalVw.current.rich, 38.dp)).background(c.tile).carTap("cancel") { engine.endRoute() }, contentAlignment = Alignment.Center) {
+                     androidx.compose.material3.Icon(androidx.compose.material.icons.Icons.Rounded.Close, null, tint = c.text, modifier = Modifier.size(20.dp))
+                 }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/CarStops.kt b/app/src/main/kotlin/com/headunit/launcher/ui/CarStops.kt
+index ce721e50..965d96a4 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/CarStops.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/CarStops.kt
+@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Column
+ import androidx.compose.foundation.layout.Row
+ import androidx.compose.foundation.layout.fillMaxWidth
+ import androidx.compose.foundation.layout.height
++import androidx.compose.foundation.layout.heightIn
+ import androidx.compose.foundation.layout.padding
+ import androidx.compose.foundation.layout.size
+ import androidx.compose.foundation.layout.widthIn
+@@ -107,13 +108,14 @@ internal fun CarStopsPanel(engine: NavEngine, actions: CarActions, small: Boolea
+             itemsIndexed(stops) { i, p ->
+                 // (the times are for the route as it is: once the order is changed here they'd be wrong until it's worked out again)
+                 val eta = if (draft == null) etas.firstOrNull { it.place === p } else null
+-                val line = if (eta != null) eta.arrive + " · " + Geo.fmtDur(eta.secs) + " · " + Geo.fmtDist(eta.dist, engine.imperial) else p.sub
+-                Row(Modifier.fillMaxWidth().height(rowH).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
++                val line = if (eta != null) eta.arrive + " · " + Geo.fmtDur(eta.secs) + " · " + Geo.fmtDist(eta.dist, engine.imperial) else ""
++                Row(Modifier.fillMaxWidth().heightIn(min = rowH).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                     Box(Modifier.size(34.dp).clip(CircleShape).background(c.accent), contentAlignment = Alignment.Center) {
+                         Text("${i + 1}", color = Color.White, fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                     }
+                     Column(Modifier.weight(1f).padding(start = 12.dp, end = 6.dp)) {
+                         Text(p.name, color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                        AddressLine(engine, p, 14.sp, maxLines = 1)
+                         if (line.isNotBlank()) Text(line, color = if (eta != null) Good else c.sub, fontSize = 14.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                     }
+                     StopButton("stp-up$i", Icons.Rounded.KeyboardArrowUp, L.t("Earlier"), btn, c.text, i > 0) {
+@@ -128,12 +130,13 @@ internal fun CarStopsPanel(engine: NavEngine, actions: CarActions, small: Boolea
+             // where you're going, last (with the time for the whole trip)
+             item {
+                 val e = engine.eta
+-                Row(Modifier.fillMaxWidth().height(rowH).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
++                Row(Modifier.fillMaxWidth().heightIn(min = rowH).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                     Box(Modifier.size(34.dp).clip(CircleShape).background(Color(0xFFEA4335)), contentAlignment = Alignment.Center) {
+                         Icon(Icons.Rounded.Flag, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                     }
+                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                         Text(engine.dest?.name ?: L.t("Destination"), color = c.text, fontSize = 18.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                        AddressLine(engine, engine.dest, 14.sp)
+                         if (e != null && draft == null) Text(e.arrive + " · " + Geo.fmtDur(e.secs) + " · " + Geo.fmtDist(e.dist, engine.imperial), color = Good, fontSize = 14.sp, maxLines = 1,
+                             overflow = TextOverflow.Ellipsis)
+                     }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+index f6987d05..3440e07c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/NavPage.kt
+@@ -298,6 +298,7 @@ internal fun BoxScope.RoutePreview(engine: NavEngine) {
+         Column(m) {
+             Text(L.t("Destination"), color = c.sub, fontSize = 13.sp)
+             Text(engine.dest?.name ?: "", color = c.text, fontSize = 17.sp, fontWeight = FontWeight.Bold, maxLines = 2, overflow = TextOverflow.Ellipsis)
++            AddressLine(engine, engine.dest, 13.sp)
+         }
+     }
+     // the ⋯ button's choices, each with its name (they were five pictures with no words, and Fly over route and Demo had a row of
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+index 64d0ddc4..6b08063b 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+@@ -511,6 +511,7 @@ fun StopsPanel(engine: NavEngine, modifier: Modifier, onClose: () -> Unit) {
+                     }
+                     Column(Modifier.weight(1f).padding(start = 12.dp)) {
+                         Text(p.name, color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                        AddressLine(engine, p, 13.sp)
+                         // when you get there, on the route as it is (not once the list here has been changed)
+                         if (stops === engine.via) engine.stopEtas.firstOrNull { it.place === p }?.let { s ->
+                             Text(s.arrive + " · " + Geo.fmtDur(s.secs) + " · " + Geo.fmtDist(s.dist, engine.imperial), color = c.sub, fontSize = 13.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+@@ -527,7 +528,10 @@ fun StopsPanel(engine: NavEngine, modifier: Modifier, onClose: () -> Unit) {
+                 Box(Modifier.size(38.dp).clip(CircleShape).background(Color(0xFFEA4335)), contentAlignment = Alignment.Center) {
+                     Icon(Icons.Rounded.Flag, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                 }
+-                Text(engine.dest?.name ?: L.t("Destination"), color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f).padding(start = 12.dp))
++                Column(Modifier.weight(1f).padding(start = 12.dp)) {
++                    Text(engine.dest?.name ?: L.t("Destination"), color = c.text, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
++                    AddressLine(engine, engine.dest, 13.sp)
++                }
+             }
+         }
+         if (stops.isEmpty()) Text(L.t("No stops yet. Add one and the route goes through it on the way."), color = c.sub, fontSize = 13.sp)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/Shared.kt b/app/src/main/kotlin/com/headunit/launcher/ui/Shared.kt
+index eb3077c5..fbdc53b6 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/Shared.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/Shared.kt
+@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.WbSunny
+ import androidx.compose.material3.Text
+ import androidx.compose.runtime.Composable
+ import androidx.compose.runtime.getValue
++import androidx.compose.runtime.produceState
+ import androidx.compose.runtime.remember
+ import androidx.compose.ui.Alignment
+ import androidx.compose.ui.Modifier
+@@ -37,6 +38,7 @@ import androidx.compose.ui.graphics.Color
+ import androidx.compose.ui.graphics.vector.ImageVector
+ import androidx.compose.ui.platform.LocalContext
+ import androidx.compose.ui.text.font.FontWeight
++import androidx.compose.ui.text.style.TextOverflow
+ import androidx.compose.ui.unit.dp
+ import androidx.compose.ui.unit.sp
+ import com.headunit.launcher.NavEngine
+@@ -324,3 +326,11 @@ fun saveLocatorImage(ctx: android.content.Context, uri: android.net.Uri): Boolea
+     if (!tmp.renameTo(f)) { tmp.copyTo(f, true); tmp.delete() }
+     return true
+ }
++
++/** The address of [place] under its name, looked up when it came without one; nothing while there's none to show. */
++@Composable
++internal fun AddressLine(engine: NavEngine, place: com.headunit.launcher.Place?, size: androidx.compose.ui.unit.TextUnit, maxLines: Int = 2) {
++    if (place == null) return
++    val line by androidx.compose.runtime.key(place) { produceState(engine.addressKnown(place), place) { value = engine.addressLine(place) } }
++    if (line.isNotBlank()) Text(line, color = LocalVw.current.sub, fontSize = size, maxLines = maxLines, overflow = TextOverflow.Ellipsis)
++}
+diff --git a/app/src/test/kotlin/com/headunit/launcher/PlaceAddressTest.kt b/app/src/test/kotlin/com/headunit/launcher/PlaceAddressTest.kt
+new file mode 100644
+index 00000000..78696162
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/PlaceAddressTest.kt
+@@ -0,0 +1,29 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class PlaceAddressTest {
++    private fun p(sub: String, name: String = "Bakkerij Jansen") = Place(name, sub, LL(52.0, 5.0))
++
++    @Test fun anAddressFromTheSearchIsShownAsItIs() {
++        val a = p("Dorpsstraat 1, 3511 AB Utrecht")
++        assertFalse(PlaceAddress.needsLookup(a))
++        assertEquals("Dorpsstraat 1, 3511 AB Utrecht", PlaceAddress.line(a, "Kerkweg 2, Zeist"))
++    }
++
++    @Test fun aPlaceFromAnotherAppGetsTheAddressAtItsPosition() {
++        for (sub in listOf("Shared from another app", "From Google Assistant", "")) {
++            assertTrue(sub, PlaceAddress.needsLookup(p(sub)))
++            assertEquals("≈ Kerkweg 2, Zeist", PlaceAddress.line(p(sub), "Kerkweg 2, Zeist"))
++        }
++    }
++
++    @Test fun nothingIsShownWithoutAnAddressOrWhenTheNameSaysItAlready() {
++        assertEquals("", PlaceAddress.line(p("Shared from another app"), null))
++        assertEquals("", PlaceAddress.line(p(""), ""))
++        assertEquals("", PlaceAddress.line(p("", "Kerkweg 2, Zeist"), "Kerkweg 2, Zeist"))
++    }
++}
+-- 
+2.56.1
+
