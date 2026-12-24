@@ -51,3 +51,5 @@ patches:
     why: The app beeped for speed bumps on the service roads beside the main road the user was riding on.
   - file: 0022-say-what-each-warning-is-and-a-large-came.patch
     why: The user couldn't tell what the beeps meant, and wanted every warning spoken, a larger camera card when speeding, and a choice for each.
+  - file: 0023-sort-trips-with-stops-and-single-places.patch
+    why: The recent list always showed trips with stops above single places, so the place the user went to last was far down.

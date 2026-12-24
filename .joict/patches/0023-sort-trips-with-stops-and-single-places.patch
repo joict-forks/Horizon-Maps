@@ -1,0 +1,153 @@
+From 4516f2962cd84f2d2c72c5d6e08d1680539b08e7 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 09:52:24 +0100
+Subject: [PATCH] fix: sort trips with stops and single places in one recent
+ list
+
+Every trip with stops was listed above every single place, however old,
+because recent places had no time to sort on. They now keep when they
+were last routed to. Places stored before that are put in order from the
+trips that ended there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdnH1xWtnMjYFdExjxx
+---
+ .../com/headunit/launcher/RecentOrder.kt      | 26 ++++++++++++++
+ .../kotlin/com/headunit/launcher/Store.kt     | 14 ++++++--
+ .../com/headunit/launcher/ui/ImmersiveNav.kt  |  6 ++--
+ .../com/headunit/launcher/RecentOrderTest.kt  | 35 +++++++++++++++++++
+ 4 files changed, 77 insertions(+), 4 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt b/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
+new file mode 100644
+index 00000000..affc6dd3
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/RecentOrder.kt
+@@ -0,0 +1,26 @@
++package com.headunit.launcher
++
++/** Puts trips with stops and single places in one recent list, the last used first. */
++object RecentOrder {
++    /** How many recent places are kept. */
++    const val MAX = 8
++
++    /**
++     * [journeys] are destinations of trips with stops and when each was planned; [places] the recent places, newest first, with
++     * when each was last routed to (0 when that isn't known). Returns each place, with the journey's time when it is one.
++     */
++    fun merge(journeys: List<Pair<Place, Long>>, places: List<Pair<Place, Long>>): List<Pair<Place, Long?>> {
++        // A place stored without a time is newer than the ones below it. Planning a trip with stops puts its destination on top of
++        // the recent places too, so the time of a trip that ended there is known.
++        // When that destination is no longer in a full list, every place still there is newer than that trip.
++        var newest = if (places.size < MAX) 0L
++            else journeys.filter { (d, _) -> places.none { Geo.dist(it.first.pos, d.pos) < 60 } }.maxOfOrNull { it.second } ?: 0L
++        val timed = places.asReversed().map { (p, t) ->
++            newest = if (t > 0) t else maxOf(newest, journeys.filter { Geo.dist(it.first.pos, p.pos) < 60 }.maxOfOrNull { it.second }
++                ?: if (newest > 0) newest + 1 else 0L)
++            Triple(p, null as Long?, newest)
++        }.asReversed()
++        // (a stable sort: a trip with stops goes before a place of the same time)
++        return (journeys.map { (p, t) -> Triple(p, t as Long?, t) } + timed).sortedByDescending { it.third }.map { it.first to it.second }
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/Store.kt b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+index e61b0e3c..6b2b9dd0 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/Store.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/Store.kt
+@@ -183,15 +183,25 @@ class PlaceStore(private val prefs: Prefs) {
+     }
+ 
+     fun recents(): List<Place> = readList("places_recent")
++    /** The recent list with when each place was last routed to (0 for one stored before that was kept), newest first. */
++    fun recentsWithTime(): List<Pair<Place, Long>> = try {
++        val a = JSONArray(prefs.s(PreferenceKeys.PLACES_RECENT, "").ifBlank { "[]" })
++        (0 until a.length()).mapNotNull { try { val o = a.getJSONObject(it); dec(o) to o.optLong("t") } catch (e: Exception) { null } }
++    } catch (e: Exception) { emptyList() }
++    private fun writeRecents(list: List<Pair<Place, Long>>) {
++        val a = JSONArray()
++        list.forEach { (p, t) -> a.put(enc(p).also { o -> if (t > 0) o.put("t", t) }) }
++        prefs.put(PreferenceKeys.PLACES_RECENT, a.toString())
++    }
+     /** Takes one place off the recent list (it's still remembered for searching without signal). */
+-    fun removeRecent(p: Place) = writeList("places_recent", recents().filterNot { same(it, p) })
++    fun removeRecent(p: Place) = writeRecents(recentsWithTime().filterNot { same(it.first, p) })
+     fun clearSlot(name: String) = prefs.put("place_$name", "")
+     fun clearParked() = prefs.put(PreferenceKeys.PLACE_PARKED, "")
+     fun clearFavourites() = prefs.put(PreferenceKeys.PLACES_FAVOURITES, "")
+     /** Forgets recent destinations and the places remembered for searching without signal. */
+     fun clearHistory() { prefs.put(PreferenceKeys.PLACES_RECENT, ""); prefs.put(PreferenceKeys.PLACES_SEEN, "") }
+     fun addRecent(p: Place) {
+-        writeList("places_recent", (listOf(p) + recents().filterNot { same(it, p) }).take(8))
++        writeRecents((listOf(p to System.currentTimeMillis()) + recentsWithTime().filterNot { same(it.first, p) }).take(RecentOrder.MAX))
+         // everywhere you have routed to is also kept for searching without signal
+         writeList("places_seen", (listOf(p) + readList("places_seen").filterNot { same(it, p) }).take(600))
+     }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+index 81a929e5..86338e92 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/ImmersiveNav.kt
+@@ -3003,14 +3003,16 @@ private fun ImmQuick(engine: NavEngine, showSaved: Boolean = true, listAlways: B
+     val saved: List<Triple<com.headunit.launcher.Place, Int, String>> = remember(rawCustom, rawFav, rawRecent, routes, rawJourneyHistory, journeyHistory, openGroup) {
+         val mine = engine.places.customs()
+         val favs = engine.places.favourites().filter { f -> mine.none { Geo.dist(it.place.pos, f.pos) < 60 } }
+-        val recents = engine.places.recents().filter { r -> favs.none { Geo.dist(it.pos, r.pos) < 60 } && mine.none { Geo.dist(it.place.pos, r.pos) < 60 } }
++        val recents = engine.places.recentsWithTime()
+         val grouped = mine.map { it.group }.filter { it.isNotBlank() }.distinct().flatMap { g ->
+             val members = mine.filter { it.group == g }
+             listOf(Triple(members.first().place, 4, g)) + (if (g == openGroup) members.map { Triple(it.place, 0, it.label) } else emptyList())
+         }
+         // (only recent places: everything saved is in the row of tiles above, which ends with "Add a place")
+         @Suppress("UNUSED_VARIABLE") val unusedGroups = grouped
+-        journeyHistory.map { Triple(it.dest, 5, it.id.toString()) } + recents.map { Triple(it, 2, it.name) }
++        com.headunit.launcher.RecentOrder.merge(journeyHistory.map { it.dest to it.id }, recents).map { (p, journey) ->
++            if (journey != null) Triple(p, 5, journey.toString()) else Triple(p, 2, p.name)
++        }.filter { (p, kind, _) -> kind == 5 || favs.none { Geo.dist(it.pos, p.pos) < 60 } && mine.none { Geo.dist(it.place.pos, p.pos) < 60 } }
+     }
+     var adding by remember { mutableStateOf(false) }
+     if (adding) AddPlaceDialog(engine, null) { adding = false }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt b/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
+new file mode 100644
+index 00000000..6308ff34
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/RecentOrderTest.kt
+@@ -0,0 +1,35 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class RecentOrderTest {
++    private val a = Place("A", "", LL(52.0, 5.0))
++    private val b = Place("B", "", LL(52.1, 5.0))
++    private val c = Place("C", "", LL(52.2, 5.0))
++    private val d = Place("D", "", LL(52.3, 5.0))
++    private fun names(journeys: List<Pair<Place, Long>>, places: List<Pair<Place, Long>>) =
++        RecentOrder.merge(journeys, places).map { (p, journey) -> if (journey != null) p.name + "+stops" else p.name }
++
++    @Test fun theLastUsedComesFirstWhateverItsKind() {
++        assertEquals(listOf("A", "B+stops", "C", "D+stops"), names(listOf(b to 30L, d to 10L), listOf(a to 40L, c to 20L)))
++    }
++
++    @Test fun aTripWithStopsGoesJustBeforeItsOwnDestination() {
++        assertEquals(listOf("A", "B+stops", "B", "C"), names(listOf(b to 31L), listOf(a to 40L, b to 30L, c to 20L)))
++    }
++
++    @Test fun placesStoredWithoutATimeKeepTheirOrderAroundTheTrips() {
++        // A was used after the trip to B, which put B in the list; C and D were used before it
++        assertEquals(listOf("A", "B+stops", "B", "C", "D"), names(listOf(b to 30L), listOf(a to 0L, b to 0L, c to 0L, d to 0L)))
++        assertEquals(listOf("A", "B+stops", "C"), names(listOf(b to 30L), listOf(a to 40L, c to 0L)))
++    }
++
++    @Test fun aFullListIsNewerThanATripWhoseDestinationDroppedOffIt() {
++        val full = List(RecentOrder.MAX) { Place("P$it", "", LL(53.0 + it, 5.0)) }
++        assertEquals(full.map { it.name } + "B+stops", names(listOf(b to 30L), full.map { it to 0L }))
++        // places with a time keep it: B itself may have been swiped off the list
++        assertEquals(listOf("P0", "B+stops") + full.drop(1).map { it.name },
++            names(listOf(b to 30L), full.mapIndexed { i, p -> p to if (i == 0) 40L else 20L - i }))
++    }
++}
+-- 
+2.56.1
+

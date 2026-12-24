@@ -1,4 +1,4 @@
-From d87e248f0c82f40e45556bb7c137c7d07e8ecb93 Mon Sep 17 00:00:00 2001
+From ba4561dcad9b78530b906d831f8865b27836abaf Mon Sep 17 00:00:00 2001
 From: jorisdejosselin <joris@joict.nl>
 Date: Wed, 23 Dec 2026 21:45:13 +0100
 Subject: [PATCH] fix: only light the lanes of the turn on the card
@@ -13,10 +13,10 @@ Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
  3 files changed, 29 insertions(+), 6 deletions(-)
 
 diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-index 8c6a0a54..c6265206 100644
+index 046839e3..b42462dc 100644
 --- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
 +++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
-@@ -8183,12 +8183,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+@@ -8220,12 +8220,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
              val fastRoad = seenFast || (laneFastFor == cur.off && laneFast)
              laneFast = fastRoad; laneFastFor = cur.off
              val realSec = if (d < (if (fastRoad) 1900 else 1000) && !arriving) r.lanes.filter {
