@@ -1,0 +1,157 @@
+From a156c3a089c72482855722d5d170bbf047f9e37f Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 19:27:56 +0100
+Subject: [PATCH] feat: put a new stop where you come past it
+
+A new stop always went last: a hairdresser 250 m ahead, added with a car
+wash 36 km on already planned, made a trip of 61 km one of 131 km. It now
+goes in its place along the route. "Add a stop" by voice is still next.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdmSoHv28fm6fLqjExC
+---
+ .../kotlin/com/headunit/launcher/NavEngine.kt |  8 +++-
+ .../kotlin/com/headunit/launcher/StopOrder.kt | 38 ++++++++++++++++++
+ .../com/headunit/launcher/ui/RouteUi.kt       |  4 +-
+ .../com/headunit/launcher/StopOrderTest.kt    | 40 +++++++++++++++++++
+ 4 files changed, 87 insertions(+), 3 deletions(-)
+ create mode 100644 app/src/main/kotlin/com/headunit/launcher/StopOrder.kt
+ create mode 100644 app/src/test/kotlin/com/headunit/launcher/StopOrderTest.kt
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 926d7cfe..f9d8e22c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -2103,10 +2103,16 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         }
+     }
+ 
++    /** [stops] with [p] added where it falls on the way: it used to go last, also when you come past it before the others. */
++    fun withStop(stops: List<Place>, p: Place): List<Place> {
++        val d = dest ?: return stops + p
++        return StopOrder.insert(stops, p, d.pos, fix?.pos, route, if (previewing) 0.0 else curProgress)
++    }
++
+     /** [next]: the stop comes before the ones already there (asked for by voice: "add a stop at …" is where to go next). */
+     fun addStop(p: Place, next: Boolean = false) {
+         val d = dest ?: return
+-        via = if (next) listOf(p) + via else via + p
++        via = if (next) listOf(p) + via else withStop(via, p)
+         stopMode = false
+         clearNearby()
+         toast(L.t("Stop added: {0}", p.name), 2500)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/StopOrder.kt b/app/src/main/kotlin/com/headunit/launcher/StopOrder.kt
+new file mode 100644
+index 00000000..81141de3
+--- /dev/null
++++ b/app/src/main/kotlin/com/headunit/launcher/StopOrder.kt
+@@ -0,0 +1,38 @@
++package com.headunit.launcher
++
++/** Where a new stop goes among the ones already planned. */
++object StopOrder {
++    /** Further from the route than this, how far along it a place lies says little about when you'd go there. */
++    private const val NEAR_ROUTE = 3000.0
++
++    /**
++     * [stops] with [p] put in where you come past it, [prog] metres into [route]. A place well away from the route goes where it
++     * makes the trip [from] here to [dest] the least longer. The stops already there keep their order.
++     */
++    fun insert(stops: List<Place>, p: Place, dest: LL, from: LL?, route: Route?, prog: Double): List<Place> {
++        if (stops.isEmpty()) return listOf(p)
++        val at = along(stops, p, route, prog) ?: shortest(stops, p, dest, from)
++        return stops.take(at) + p + stops.drop(at)
++    }
++
++    private fun along(stops: List<Place>, p: Place, route: Route?, prog: Double): Int? {
++        val r = route ?: return null
++        val mine = RouteExtras.project(r, p.pos, NEAR_ROUTE, prog)?.first ?: return null
++        // (each stop is looked for after the one before it: a route can come past the same place twice)
++        var off = prog
++        stops.forEachIndexed { i, s ->
++            off = RouteExtras.project(r, s.pos, NEAR_ROUTE, off)?.first ?: return null
++            if (mine < off) return i
++        }
++        return stops.size
++    }
++
++    private fun shortest(stops: List<Place>, p: Place, dest: LL, from: LL?): Int {
++        val pts = listOf(from) + stops.map { it.pos } + dest
++        return (0..stops.size).minByOrNull { i ->
++            val b = pts[i + 1]!!
++            val a = pts[i] ?: return@minByOrNull Geo.dist(p.pos, b)
++            Geo.dist(a, p.pos) + Geo.dist(p.pos, b) - Geo.dist(a, b)
++        } ?: stops.size
++    }
++}
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+index 81c80693..6517aed3 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/RouteUi.kt
+@@ -461,7 +461,7 @@ fun StopsPanel(engine: NavEngine, modifier: Modifier, onClose: () -> Unit) {
+         }
+         if (results.isNotEmpty()) Column(Modifier.clip(RoundedCornerShape(16.dp)).background(c.tile)) {
+             results.forEach { p ->
+-                Row(Modifier.fillMaxWidth().clickable { stops = (stops + p).take(8); q = ""; results = emptyList() }.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
++                Row(Modifier.fillMaxWidth().clickable { if (stops.size < 8) stops = engine.withStop(stops, p); q = ""; results = emptyList() }.padding(horizontal = 14.dp, vertical = 9.dp), verticalAlignment = Alignment.CenterVertically) {
+                     Icon(Icons.Rounded.Add, null, tint = blue, modifier = Modifier.size(22.dp))
+                     Column(Modifier.padding(start = 10.dp)) {
+                         Text(p.name, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+@@ -498,7 +498,7 @@ fun StopsPanel(engine: NavEngine, modifier: Modifier, onClose: () -> Unit) {
+         if (mine.isNotEmpty()) {
+             Text(L.t("Your places"), color = c.sub, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+-                for ((name, p) in mine) Box(Modifier.clip(RoundedCornerShape(12.dp)).background(c.tile).clickable { stops = (stops + p).take(8) }
++                for ((name, p) in mine) Box(Modifier.clip(RoundedCornerShape(12.dp)).background(c.tile).clickable { if (stops.size < 8) stops = engine.withStop(stops, p) }
+                     .padding(horizontal = 16.dp, vertical = 10.dp)) { Text(name, color = c.text, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1) }
+             }
+         }
+diff --git a/app/src/test/kotlin/com/headunit/launcher/StopOrderTest.kt b/app/src/test/kotlin/com/headunit/launcher/StopOrderTest.kt
+new file mode 100644
+index 00000000..3f719750
+--- /dev/null
++++ b/app/src/test/kotlin/com/headunit/launcher/StopOrderTest.kt
+@@ -0,0 +1,40 @@
++package com.headunit.launcher
++
++import org.junit.Assert.assertEquals
++import org.junit.Test
++
++class StopOrderTest {
++    // 50 km due east, a point every kilometre
++    private val lat = 52.0
++    private val km = 1000.0 / (111320.0 * Math.cos(Math.toRadians(lat)))
++    private fun at(east: Double, north: Double = 0.0) = LL(lat + north / 110.574, 5.0 + east * km)
++    private fun stop(name: String, east: Double, north: Double = 0.0) = Place(name, "", at(east, north))
++    private fun route(pts: List<LL>): Route {
++        val cum = DoubleArray(pts.size)
++        for (i in 1 until pts.size) cum[i] = cum[i - 1] + Geo.dist(pts[i - 1], pts[i])
++        return Route(pts, cum, emptyList(), cum.last(), cum.last() / 20.0, 0.0)
++    }
++    private val road = route((0..50).map { at(it.toDouble()) })
++    private val end = at(50.0)
++    private fun order(stops: List<Place>, p: Place, r: Route? = road, prog: Double = 0.0, dest: LL = end, from: LL? = at(0.0)) =
++        StopOrder.insert(stops, p, dest, from, r, prog).joinToString(" ") { it.name }
++
++    @Test fun aStopYouPassFirstGoesFirst() {
++        assertEquals("hairdresser carwash", order(listOf(stop("carwash", 36.0)), stop("hairdresser", 0.3)))
++        assertEquals("a b c", order(listOf(stop("a", 10.0), stop("c", 30.0)), stop("b", 20.0, 0.5)))
++        assertEquals("a c d", order(listOf(stop("a", 10.0), stop("c", 30.0)), stop("d", 40.0)))
++        assertEquals("only", order(emptyList(), stop("only", 20.0)))
++    }
++
++    @Test fun awayFromTheRouteItGoesWhereItAddsLeast() {
++        assertEquals("a far c", order(listOf(stop("a", 10.0), stop("c", 30.0)), stop("far", 20.0, 8.0)))
++        assertEquals("a far c", order(listOf(stop("a", 10.0), stop("c", 30.0)), stop("far", 20.0, 8.0), r = null))
++        assertEquals("a b", order(listOf(stop("a", 10.0)), stop("b", 30.0), r = null, from = null))
++    }
++
++    @Test fun aRoadDrivenTwiceKeepsTheOrderOfTheStops() {
++        // out to 20 km and back: "back" is only stopped at on the way back
++        val there = (0..20).map { at(it.toDouble()) }; val back = (19 downTo 0).map { at(it.toDouble()) }
++        assertEquals("turn back new", order(listOf(stop("turn", 20.0), stop("back", 10.0)), stop("new", 5.0), r = route(there + back), prog = 8000.0, dest = at(0.0), from = at(8.0)))
++    }
++}
+-- 
+2.56.1
+

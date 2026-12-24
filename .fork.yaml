@@ -67,3 +67,7 @@ patches:
     why: A search for an estate gave the bus stop of the same name, 1.7 km away, and an address could give only a point on its street, without a word about either.
   - file: 0030-find-every-place-of-the-kind-you-type.patch
     why: Typing "carwash" found 8 places where Google Maps shows many more, because upstream only kept names starting with the word; TomTom had the rest.
+  - file: 0031-keep-one-card-over-the-map-with-all-loca.patch
+    why: Tapping the map with "See all locations" open put a second card over the list, which covered half of it.
+  - file: 0032-put-a-new-stop-where-you-come-past-it.patch
+    why: A new stop always went last, so a stop just ahead on a trip that already had one further on sent the user there and back again.

@@ -1,0 +1,82 @@
+From f410c506bd5f1e6ef86fc18367f58b1287dc9316 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 19:27:56 +0100
+Subject: [PATCH] fix: keep one card over the map with all locations open
+
+With "See all locations" open, holding on the map or tapping a place or
+favourite beside a pin opened its card over the list. A tap beside a pin
+now picks that place in the list, and holding on the map closes the list.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01NfuJdmSoHv28fm6fLqjExC
+---
+ .../main/kotlin/com/headunit/launcher/NavEngine.kt    | 11 ++++++++++-
+ app/src/main/kotlin/com/headunit/launcher/ui/App.kt   |  2 +-
+ 2 files changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index 7c7dde83..926d7cfe 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -963,7 +963,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         map.onAlprTap = { who -> toast(L.t("Number-plate camera") + (if (who.isNotBlank()) " · $who" else ""), 3500) }
+         map.onReportTap = { p -> reportAt(p)?.let { r -> showReportCard(r) } }
+         // a shop or business tapped on the map: its preview card (it used to only say to hold on it)
+-        map.onPoiTap = { name, p, kind ->
++        map.onPoiTap = poi@{ name, p, kind ->
++            // ("all locations" open: a tap on one of them picks it in the list, and no other card comes over the list)
++            if (chain != null) { chainNear(p); return@poi }
+             // (one of the app's own fuel / charger / car park icons can sit on the map's own label for the same place, and both
+             // report the tap: the card opens once)
+             val tapNow = android.os.SystemClock.uptimeMillis()
+@@ -3149,6 +3151,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val here = fix?.pos
+         val centre = (if (aroundMap) map.center() else here ?: map.center()) ?: return
+         chainQuery = q
++        this.here = null
+         chainJob?.cancel()
+         chainBusy = true
+         chainJob = scope.launch {
+@@ -3201,6 +3204,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         val chargers = category && q == "EV charging station"
+         val evDetourMin = if (chargers) prefs.i(PreferenceKeys.EV_DETOUR_MIN, 0) else 0
+         chainQuery = q
++        here = null
+         chainJob?.cancel()
+         chainBusy = true
+         val prog = curProgress
+@@ -3424,6 +3428,9 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+         chain?.spots?.getOrNull(i)?.let { selectChain(it) }
+     }
+ 
++    /** Picks the branch at [p], a place tapped on the map beside its pin. */
++    fun chainNear(p: LL) { chain?.spots?.minByOrNull { Geo.dist(it.place.pos, p) }?.takeIf { Geo.dist(it.place.pos, p) < 100.0 }?.let { selectChain(it) } }
++
+     fun chainGo(s: ChainSpot) { closeChain(); startRoute(s.place) }
+ 
+     fun chainAddStop(s: ChainSpot) { closeChain(); stopsEditor = false; if (route != null && dest != null) addStop(s.place) else startRoute(s.place) }
+@@ -7261,6 +7268,8 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+      */
+     fun showHere(place: Place, kind: String = "") {
+         val p = place.pos
++        // (one panel at a time: holding on the map with "all locations" open closes the list)
++        if (chain != null || chainBusy) closeChain()
+         val dist = fix?.pos?.let { Geo.dist(it, p) } ?: -1.0
+         here = HereCard(place, true, distM = dist)
+         // (a place tapped on the map too: the map moves so it isn't left under the card; not on a route, which keeps following you)
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ui/App.kt b/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
+index e5241d69..21823fe8 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ui/App.kt
+@@ -332,7 +332,7 @@ fun App(prefs: Prefs, engine: NavEngine, map: MapBinding) { SafeArea(prefs) { Te
+     }
+     val savedNow = androidx.compose.runtime.rememberUpdatedState(savedShown)
+     androidx.compose.runtime.DisposableEffect(map) {
+-        map.onFavTap = { i -> savedNow.value.getOrNull(i)?.let { engine.showHere(it.first) } }
++        map.onFavTap = { i -> savedNow.value.getOrNull(i)?.let { if (engine.chain != null) engine.chainNear(it.first.pos) else engine.showHere(it.first) } }
+         onDispose { map.onFavTap = null }
+     }
+     // the extra 3D features (Settings > On the map)
+-- 
+2.56.1
+
