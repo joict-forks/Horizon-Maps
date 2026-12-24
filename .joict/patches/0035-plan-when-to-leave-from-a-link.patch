@@ -1,0 +1,217 @@
+From 8c1502fef7789fddf99fd060490f3e06412574d6 Mon Sep 17 00:00:00 2001
+From: jorisdejosselin <joris@joict.nl>
+Date: Thu, 24 Dec 2026 22:34:34 +0100
+Subject: [PATCH] feat: plan when to leave from a link
+
+"Arrive by" could only be set on the route's screen, so a voice assistant
+couldn't ask for it. A link with intent=plan_arrival and the time to be
+there now does the same with nothing to tap, and leaves a trip under way
+alone. When the traffic can't be asked it says so instead of guessing.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ INTEGRATION.md                                |  4 ++
+ .../com/headunit/launcher/ExternalLinks.kt    | 21 ++++---
+ .../main/kotlin/com/headunit/launcher/I18n.kt |  4 ++
+ .../kotlin/com/headunit/launcher/NavEngine.kt | 56 ++++++++++++++++---
+ .../headunit/launcher/ExternalLinksTest.kt    | 11 ++++
+ 5 files changed, 81 insertions(+), 15 deletions(-)
+
+diff --git a/INTEGRATION.md b/INTEGRATION.md
+index 109e50d8..50cb40ef 100644
+--- a/INTEGRATION.md
++++ b/INTEGRATION.md
+@@ -65,6 +65,10 @@ Add `&avoid=motorways` to keep that trip off motorways, whatever the settings sa
+ 
+ `geo:0,0?intent=stop_navigation` ends the current trip.
+ 
++`geo:0,0?q=<place>&intent=plan_arrival&arrive=2026-12-25T13:00` plans a trip for later, as "Arrive by" does: Horizon works out when
++to leave with the traffic expected then, and rings when it's time. `arrive` is a date and time on the phone's own clock. A trip
++under way carries on; an earlier planned trip is replaced.
++
+ ### Also accepted
+ 
+ - `android.intent.action.NAVIGATE` with a `geo:` link (what Google Assistant and Gemini send).
+diff --git a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+index 1a2123f6..61d3af1c 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/ExternalLinks.kt
+@@ -9,10 +9,11 @@ import java.net.URLDecoder
+ /** [addStop]: asked for as a stop on the way ("add a stop at …"), rather than as where to go instead. */
+ /** [startNow]: navigation begins by itself, with no route choice to tap. [stop]: ends the route instead of naming a place.
+  *  [settings]: for that trip only, by setting key (null: back to the usual one); [refused]: what the link asked for that can't be set.
+- *  [change]: no new destination, only [settings] for the trip under way. [stops]: places to pass on the way there, in order. */
++ *  [change]: no new destination, only [settings] for the trip under way. [stops]: places to pass on the way there, in order.
++ *  [arriveBy]: don't go now, but tell you when to leave to be there then (0: the link gave no time that can be read). */
+ class SharedTarget(val pos: LL?, val name: String, val query: String?, val addStop: Boolean = false, val startNow: Boolean = false, val stop: Boolean = false,
+     val settings: Map<String, String?> = emptyMap(), val refused: List<String> = emptyList(), val change: Boolean = false,
+-    val stops: List<LinkStop> = emptyList())
++    val stops: List<LinkStop> = emptyList(), val arriveBy: Long? = null)
+ 
+ /** A stop named in a link: its place when the link gives coordinates, otherwise [query] to look up. */
+ class LinkStop(val name: String, val pos: LL?, val query: String)
+@@ -120,12 +121,17 @@ object ExternalLinks {
+         return u
+     }
+ 
+-    /** Whether the link [raw] says where to go now, or to stop: not one that adds a stop to the trip under way or changes how it's driven. */
++    /** Whether the link [raw] says where to go now, or to stop: not one that adds a stop to the trip under way, changes how it's driven or plans one for later. */
+     fun replacesTrip(raw: String): Boolean {
+         val intent = if (raw.trim().startsWith("geo:", true)) param(raw.trim(), "intent") else null
+-        return !intent.equals("add_a_stop", true) && !intent.equals("change_trip", true)
++        return listOf("add_a_stop", "change_trip", "plan_arrival").none { it.equals(intent, true) }
+     }
+ 
++    /** "2026-12-25T13:00" as the phone's own time, in ms; 0 when it isn't a time. */
++    private fun time(s: String?): Long = try {
++        java.time.LocalDateTime.parse(s.orEmpty().trim()).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
++    } catch (e: java.time.format.DateTimeParseException) { 0L }
++
+     /** Works out where to go (blocking: may follow a short link over the network). */
+     fun parse(raw: String): SharedTarget? {
+         val text = raw.trim()
+@@ -141,14 +147,15 @@ object ExternalLinks {
+             val stop = intent.equals("add_a_stop", true)
+             val now = intent.equals("start_navigation", true)
+             val change = intent.equals("change_trip", true)
++            val arrive = if (intent.equals("plan_arrival", true)) time(param(text, "arrive")) else null
+             val asked = if (now || change) TripSettings.read(param(text, "avoid"), param(text, "set")) else TripSettings.Asked(emptyMap(), emptyList())
+             if (change) return SharedTarget(null, "", null, settings = asked.asked, refused = asked.refused, change = true)
+             val stops = if (now) stops(param(text, "stops")) else emptyList()
+             val qp = ll(q)
+-            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, settings = asked.asked, refused = asked.refused, stops = stops)
+-            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, settings = asked.asked, refused = asked.refused, stops = stops)
++            if (qp != null) return SharedTarget(qp, label.ifBlank { "Shared location" }, null, stop, now, settings = asked.asked, refused = asked.refused, stops = stops, arriveBy = arrive)
++            if (!q.isNullOrBlank()) return SharedTarget(null, q, q.replace(Regex("\\([^)]*\\)"), "").trim(), stop, now, settings = asked.asked, refused = asked.refused, stops = stops, arriveBy = arrive)
+             val p = ll(text.removePrefix("geo:").substringBefore('?'))
+-            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, settings = asked.asked, refused = asked.refused, stops = stops) else null
++            return if (p != null) SharedTarget(p, "Shared location", null, stop, now, settings = asked.asked, refused = asked.refused, stops = stops, arriveBy = arrive) else null
+         }
+         if (lower.startsWith("google.navigation:")) {
+             val q = param(text.replaceFirst(":", ":?"), "q") ?: text.substringAfter(':').substringAfter("q=").substringBefore('&').let { dec(it) }
+diff --git a/app/src/main/kotlin/com/headunit/launcher/I18n.kt b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+index dea05afc..41928ca0 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/I18n.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/I18n.kt
+@@ -1048,6 +1048,8 @@ object L {
+         "Horizon Nav works out when to leave with the traffic expected then, keeps checking it, and rings as an alarm when it's time to go, also when the app is closed." to listOf("Horizon Nav berekent wanneer u moet vertrekken met het verwachte verkeer, blijft dat controleren en gaat af als een wekker wanneer het tijd is, ook als de app gesloten is.", "Horizon Nav berechnet mit dem erwarteten Verkehr, wann Sie losfahren müssen, prüft ihn weiter und klingelt wie ein Wecker, wenn es Zeit ist, auch bei geschlossener App.", "Horizon Nav calcule l'heure de départ selon le trafic prévu, continue de le vérifier et sonne comme un réveil quand il est temps de partir, même si l'application est fermée.", "Horizon Nav calcula cuándo salir con el tráfico previsto, lo sigue comprobando y suena como una alarma cuando es hora, también con la aplicación cerrada."),
+         "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Met de app gesloten rekent hij vanaf waar u nu bent. Sta locatie altijd toe om te rekenen vanaf waar u dan bent.", "Bei geschlossener App zählt Ihr jetziger Standort. Erlauben Sie den Standort immer, damit der dann aktuelle zählt.", "Application fermée, le calcul part d'où vous êtes maintenant. Autorisez toujours la position pour partir d'où vous serez alors.", "Con la aplicación cerrada, cuenta desde donde está ahora. Permita siempre la ubicación para contar desde donde esté entonces."),
+         "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Meldingen staan uit voor deze app, dus hij kan u niet waarschuwen. Zet ze aan in de instellingen van de telefoon.", "Benachrichtigungen sind für diese App aus, daher kann sie nicht erinnern. Schalten Sie sie in den Telefoneinstellungen ein.", "Les notifications sont désactivées pour cette application : elle ne peut pas vous prévenir. Activez-les dans les réglages du téléphone.", "Las notificaciones están desactivadas para esta aplicación y no puede avisarle. Actívelas en los ajustes del teléfono."),
++        "That arrival time has passed or can't be read" to listOf("Die aankomsttijd is voorbij of niet te lezen", "Diese Ankunftszeit ist vorbei oder nicht lesbar", "Cette heure d'arrivée est passée ou illisible", "Esa hora de llegada ya pasó o no se puede leer"),
++        "Couldn't work out when to leave for {0}, so there's no reminder" to listOf("Kon niet berekenen wanneer u naar {0} moet vertrekken, dus er is geen herinnering", "Abfahrtszeit nach {0} konnte nicht berechnet werden, daher keine Erinnerung", "Impossible de calculer l'heure de départ pour {0} : pas de rappel", "No se pudo calcular cuándo salir hacia {0}, así que no hay aviso"),
+         "Time to leave: alarm" to listOf("Tijd om te vertrekken: wekker", "Zeit loszufahren: Alarm", "Heure de partir : alarme", "Hora de salir: alarma"),
+         "Bus or tram stop" to listOf("Bus- of tramhalte", "Bus- oder Straßenbahnhaltestelle", "Arrêt de bus ou de tram", "Parada de autobús o tranvía"),
+         "Street only, not the house" to listOf("Alleen de straat, niet het huis", "Nur die Straße, nicht das Haus", "Rue seulement, pas la maison", "Solo la calle, no la casa"),
+@@ -2844,6 +2846,8 @@ object L {
+         "Horizon Nav works out when to leave with the traffic expected then, keeps checking it, and rings as an alarm when it's time to go, also when the app is closed." to listOf("Horizon Nav calcola quando partire con il traffico previsto, continua a controllarlo e suona come una sveglia quando è ora, anche con l'app chiusa.", "O Horizon Nav calcula quando partir com o trânsito previsto, continua a verificá-lo e toca como um alarme quando é hora, mesmo com a app fechada.", "Horizon Nav oblicza, kiedy wyjechać przy spodziewanym ruchu, dalej go sprawdza i dzwoni jak budzik, gdy nadejdzie czas, także przy zamkniętej aplikacji."),
+         "With the app closed, it counts from where you are now. To count from where you are then, allow location all the time." to listOf("Con l'app chiusa conta da dove sei ora. Consenti sempre la posizione per contare da dove sarai allora.", "Com a app fechada, conta a partir de onde está agora. Permita sempre a localização para contar de onde estiver então.", "Przy zamkniętej aplikacji liczy od miejsca, w którym jesteś teraz. Zezwól na lokalizację zawsze, aby liczyć od miejsca, w którym wtedy będziesz."),
+         "Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings." to listOf("Le notifiche sono disattivate per questa app, quindi non può avvisarti. Attivale nelle impostazioni del telefono.", "As notificações estão desligadas para esta app, por isso não pode avisar. Ligue-as nas definições do telefone.", "Powiadomienia tej aplikacji są wyłączone, więc nie może przypomnieć. Włącz je w ustawieniach telefonu."),
++        "That arrival time has passed or can't be read" to listOf("Quell'ora di arrivo è passata o non è leggibile", "Essa hora de chegada já passou ou não é legível", "Ta godzina przyjazdu minęła lub jest nieczytelna"),
++        "Couldn't work out when to leave for {0}, so there's no reminder" to listOf("Impossibile calcolare quando partire per {0}, quindi nessun promemoria", "Não foi possível calcular quando partir para {0}, por isso não há lembrete", "Nie udało się obliczyć, kiedy wyjechać do {0}, więc nie będzie przypomnienia"),
+         "Time to leave: alarm" to listOf("Ora di partire: sveglia", "Hora de partir: alarme", "Czas jechać: alarm"),
+         "Bus or tram stop" to listOf("Fermata di autobus o tram", "Paragem de autocarro ou elétrico", "Przystanek autobusowy lub tramwajowy"),
+         "Street only, not the house" to listOf("Solo la via, non la casa", "Só a rua, não a casa", "Tylko ulica, nie dom"),
+diff --git a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+index ff4e77d4..52e8a914 100644
+--- a/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
++++ b/app/src/main/kotlin/com/headunit/launcher/NavEngine.kt
+@@ -5582,6 +5582,7 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+      * isn't one. The other screen (phone or car) follows through [RouteSync].
+      */
+     fun handsFree(t: SharedTarget): Boolean {
++        if (t.arriveBy != null) { planLinked(t, t.arriveBy); return true }
+         if (!t.stop && !t.startNow && !t.change) return false
+         val refused = if (t.refused.isEmpty()) null else L.t("Not a setting for one trip: {0}", t.refused.joinToString(", "))
+         if (t.change) {
+@@ -9019,19 +9020,58 @@ class NavEngine(private val ctx: Context, val prefs: Prefs, val map: MapBinding)
+                     LeavePlan.leaveAt(arriveMs, usual, if (soon) r?.time else null)
+                 }
+             } ?: (arriveMs - ((r?.time ?: 1800.0) * 1000).toLong() - 5 * 60_000L)
+-            val now = System.currentTimeMillis()
+-            // (told here already when it's nearly time, or past it)
+-            LeaveReminder.set(ctx, prefs, LeavePlan(d, arriveMs, leave, from, stops, through, query, settings, warned = leave - now <= LeavePlan.WARN_MS, rung = leave <= now))
+             // back to the map, where the planned card shows the leave time
+             if (previewing) endRoute()
+-            val f = Clock.format()
+-            toast(if (leave <= now) L.t("Leave now to arrive by {0}", f.format(Date(arriveMs)))
+-                else if (!LeaveReminder.canRing(ctx)) L.t("Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings.")
+-                else L.t("Leave by {0} to arrive by {1}. I'll remind you.", f.format(Date(leave)), f.format(Date(arriveMs))), 5000)
+-            watchPlanned()
++            remindToLeave(LeavePlan(d, arriveMs, leave, from, stops, through, query, settings))
++        }
++    }
++
++    private fun remindToLeave(p: LeavePlan) {
++        val now = System.currentTimeMillis()
++        // (told here already when it's nearly time, or past it)
++        LeaveReminder.set(ctx, prefs, p.copy(warned = p.leaveBy - now <= LeavePlan.WARN_MS, rung = p.leaveBy <= now))
++        val f = Clock.format()
++        toast(if (p.leaveBy <= now) L.t("Leave now to arrive by {0}", f.format(Date(p.arriveBy)))
++            else if (!LeaveReminder.canRing(ctx)) L.t("Notifications are off for this app, so it can't remind you. Turn them on in the phone's settings.")
++            else L.t("Leave by {0} to arrive by {1}. I'll remind you.", f.format(Date(p.leaveBy)), f.format(Date(p.arriveBy))), 5000)
++        watchPlanned()
++    }
++
++    /**
++     * A link that plans a trip for later (intent=plan_arrival): as [planArriveBy], but with no route on screen, and a trip under
++     * way carries on. Nothing is planned when the traffic can't be asked: nobody is looking at a route to tell a guess by.
++     */
++    private fun planLinked(t: SharedTarget, arriveMs: Long) {
++        if (arriveMs <= System.currentTimeMillis()) { toast(L.t("That arrival time has passed or can't be read"), 7000); return }
++        scope.launch {
++            val q = t.query?.trim().orEmpty()
++            val to = t.pos?.let { Place(t.name, "Shared from another app", it) } ?: findNamed(q)
++            if (to == null) { toast(notFound(q), 7000); return@launch }
++            val from = fix?.pos ?: map.center()
++            val leave = if (from == null || !hasKey || !online()) null else {
++                val query = queryFor(from, to)
++                withContext(Dispatchers.IO) {
++                    val target = kotlinx.coroutines.withTimeoutOrNull(3_000L) { kotlinx.coroutines.runInterruptible { try { streetTarget(to) } catch (e: Exception) { to.pos } } } ?: to.pos
++                    try {
++                        val usual = TomTomRest.departureFor(apiKey, from, target, emptyList(), arriveMs, query)
++                        val live = if (usual != null && usual - System.currentTimeMillis() < LeavePlan.LIVE_MS) TomTomRest.secondsNow(apiKey, from, target, emptyList(), query) else null
++                        LeavePlan.leaveAt(arriveMs, usual, live)?.let { LeavePlan(to.copy(pos = target), arriveMs, it, from, query = query) }
++                    } catch (e: Exception) { null }
++                }
++            }
++            if (leave == null) toast(L.t("Couldn't work out when to leave for {0}, so there's no reminder", to.name), 9000) else remindToLeave(leave)
+         }
+     }
+ 
++    /** What TomTom is asked for a new trip to [to] (the vehicle and what to avoid); the trip under way keeps its own. */
++    private fun queryFor(from: LL, to: Place): String {
++        val judgedFor = mwFor; val judged = mwTripM
++        syncRoutePrefs(from, to.pos, newTrip = true)
++        val query = TomTomRest.tripQuery()
++        dest?.let { mwFor = judgedFor; mwTripM = judged; syncRoutePrefs(from, it.pos) }
++        return query
++    }
++
+     fun cancelPlanned() { LeaveReminder.cancel(ctx, prefs); plannedJob?.cancel() }
+ 
+     /** Starts the planned trip now, with its stops and its own settings. */
+diff --git a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+index 4dff7b49..53bd2362 100644
+--- a/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
++++ b/app/src/test/kotlin/com/headunit/launcher/ExternalLinksTest.kt
+@@ -80,6 +80,17 @@ class ExternalLinksTest {
+         assertEquals(mapOf("avoid_motorway" to "false", "soundmode" to null), t.settings)
+     }
+ 
++    @Test fun plansATripForLater() {
++        val t = ExternalLinks.parse("geo:0,0?q=Ullerberg%2C%20Ermelo&intent=plan_arrival&arrive=2026-12-25T13:00&n=1")!!
++        val at = java.time.LocalDateTime.of(2026, 12, 25, 13, 0).atZone(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
++        assertEquals(at, t.arriveBy)
++        assertEquals("Ullerberg, Ermelo", t.query)
++        assertFalse(t.startNow)
++        assertFalse(ExternalLinks.replacesTrip("geo:0,0?q=x&intent=plan_arrival&arrive=2026-12-25T13:00"))
++        for (l in listOf("", "&arrive=13:00", "&arrive=tomorrow")) assertEquals(0L, ExternalLinks.parse(bigBen.replace("start_navigation", "plan_arrival") + l)!!.arriveBy)
++        assertNull(ExternalLinks.parse("$bigBen&arrive=2026-12-25T13:00")!!.arriveBy)
++    }
++
+     @Test fun startsWithStopsInOrder() {
+         val t = ExternalLinks.parse("$bigBen&avoid=motorways&stops=Kerkstraat%201%2C%20Zeist%7C52.0907%2C5.1214%28Dom%29%7C%20%7C51.5033,-0.1196&set=northup:on")!!
+         assertTrue(t.startNow)
+-- 
+2.56.1
+

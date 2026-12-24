@@ -75,3 +75,5 @@ patches:
     why: A destination given by voice within 4 minutes of an earlier trip was ignored, and the app carried on with the old trip instead.
   - file: 0034-take-the-nearest-by-riding-time-not-in-a.patch
     why: Asked by voice for the nearest car wash, the app went to one 0.7 km away in a straight line but 14 minutes round over the canal, with one 3 minutes away.
+  - file: 0035-plan-when-to-leave-from-a-link.patch
+    why: The user wants to ask the voice assistant to be told when to leave to arrive on time, and "Arrive by" could only be set on the app's own screen.
