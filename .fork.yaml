@@ -65,3 +65,5 @@ patches:
     why: Naming a favourite, the card with the name field stayed behind the keyboard, so the user couldn't see what they typed.
   - file: 0029-tell-bus-stops-and-bare-streets-from-the.patch
     why: A search for an estate gave the bus stop of the same name, 1.7 km away, and an address could give only a point on its street, without a word about either.
+  - file: 0030-find-every-place-of-the-kind-you-type.patch
+    why: Typing "carwash" found 8 places where Google Maps shows many more, because upstream only kept names starting with the word; TomTom had the rest.
